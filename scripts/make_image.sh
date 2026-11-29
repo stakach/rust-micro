@@ -45,7 +45,7 @@ if [ -f .tmp/hive.dat ]; then
   fi
   IMAGE_PROFILE=$(tr -d '\r\n' < "$IMAGE_PROFILE_MARKER")
   case "$IMAGE_PROFILE" in
-    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe|processor-probe) ;;
+    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe|processor-probe|class-output-probe) ;;
     *)
       echo "error: unsupported staged image profile: $IMAGE_PROFILE" >&2
       exit 1
@@ -337,6 +337,15 @@ if [ -d "$FIXTURES" ]; then
     done
   fi
 
+fi
+
+if [ "$IMAGE_PROFILE" = class-output-probe ]; then
+  CLASS_OUTPUT_PROBE=../.tmp/native-class-output-probe/class_output_probe.exe
+  if [ ! -s "$CLASS_OUTPUT_PROBE" ]; then
+    echo "error: verified class output probe missing at $CLASS_OUTPUT_PROBE - run tests/native/class_output_probe/build.sh" >&2
+    exit 1
+  fi
+  stage_file "$CLASS_OUTPUT_PROBE" "$ESP_STAGE/Windows/system32/class_output_probe.exe"
 fi
 
 cmp .tmp/libernt/tree/Windows/system32/drivers/acpi.sys \
