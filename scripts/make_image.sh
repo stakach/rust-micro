@@ -45,7 +45,7 @@ if [ -f .tmp/hive.dat ]; then
   fi
   IMAGE_PROFILE=$(tr -d '\r\n' < "$IMAGE_PROFILE_MARKER")
   case "$IMAGE_PROFILE" in
-    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup) ;;
+    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe) ;;
     *)
       echo "error: unsupported staged image profile: $IMAGE_PROFILE" >&2
       exit 1
@@ -314,6 +314,17 @@ if [ -d "$FIXTURES" ]; then
     done
     for name in font_run_setup font_acceptance; do
       stage_file "../.tmp/native-font-cleanup/$name.exe" "$ESP_STAGE/Windows/system32/$name.exe"
+    done
+  fi
+
+  if [ "$IMAGE_PROFILE" = win32k-seh-probe ]; then
+    for name in seh_probe_run_setup seh_probe_acceptance; do
+      WIN32K_SEH_PROBE=../.tmp/native-win32k-seh-probe/$name.exe
+      if [ ! -s "$WIN32K_SEH_PROBE" ]; then
+        echo "error: native win32k SEH probe fixture missing at $WIN32K_SEH_PROBE - run tests/native/win32k_seh_probe/build.sh" >&2
+        exit 1
+      fi
+      stage_file "$WIN32K_SEH_PROBE" "$ESP_STAGE/Windows/system32/$name.exe"
     done
   fi
 
