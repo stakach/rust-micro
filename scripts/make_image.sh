@@ -45,7 +45,7 @@ if [ -f .tmp/hive.dat ]; then
   fi
   IMAGE_PROFILE=$(tr -d '\r\n' < "$IMAGE_PROFILE_MARKER")
   case "$IMAGE_PROFILE" in
-    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe) ;;
+    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe|processor-probe) ;;
     *)
       echo "error: unsupported staged image profile: $IMAGE_PROFILE" >&2
       exit 1
@@ -302,6 +302,15 @@ if [ -d "$FIXTURES" ]; then
       exit 1
     fi
     stage_file "$FILE_ACCEPTANCE" "$ESP_STAGE/Windows/system32/file_acceptance.exe"
+  fi
+
+  if [ "$IMAGE_PROFILE" = processor-probe ]; then
+    PROCESSOR_PROBE=../.tmp/native-processor-probe/processor_probe.exe
+    if [ ! -s "$PROCESSOR_PROBE" ]; then
+      echo "error: source-built processor probe missing at $PROCESSOR_PROBE - run tests/native/processor_probe/build.sh" >&2
+      exit 1
+    fi
+    stage_file "$PROCESSOR_PROBE" "$ESP_STAGE/Windows/system32/processor_probe.exe"
   fi
 
   if [ "$IMAGE_PROFILE" = font-cleanup ]; then
