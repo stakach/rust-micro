@@ -64,6 +64,25 @@ fn hook_debug_number(mut value: u64) {
     }
 }
 
+fn trace_idle_watch(snapshot: crate::scheduler::IdleWatchSnapshot) {
+    crate::arch::log("[idle-watch] target/reply/selected/entered/blocked/last-block/state/sched/enq/prio/sc/active-sc/hold/aff/dom/cpu/current/curdom/qtop=");
+    for (index, value) in [
+        u64::from(snapshot.target.0), snapshot.reply, snapshot.selected, snapshot.entered,
+        snapshot.blocked,
+        snapshot.last_block, snapshot.state as u64, u64::from(snapshot.schedulable),
+        u64::from(snapshot.enqueued), u64::from(snapshot.priority),
+        snapshot.sc.map_or(u64::MAX, u64::from),
+        snapshot.active_sc.map_or(u64::MAX, u64::from), snapshot.execution_hold,
+        u64::from(snapshot.affinity), u64::from(snapshot.domain), u64::from(snapshot.cpu),
+        snapshot.current.map_or(u64::MAX, |id| u64::from(id.0)),
+        u64::from(snapshot.current_domain), snapshot.queue_top.map_or(u64::MAX, u64::from),
+    ].into_iter().enumerate() {
+        if index != 0 { crate::arch::log("/"); }
+        hook_debug_number(value);
+    }
+    crate::arch::log("\n");
+}
+
 fn trace_hook_debug_return(stage: &'static str, invoker: Option<crate::tcb::TcbId>) {
     use crate::kernel::KERNEL;
     let s = unsafe { KERNEL.get() };
@@ -1518,6 +1537,9 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             // through and returning, since they have no scheduler
             // state and shouldn't sit in a wait-for-IRQ loop.
             let _ = result;
+            if let Some(snapshot) = s.scheduler.take_idle_watch_snapshot() {
+                trace_idle_watch(snapshot);
+            }
             // SMP: flush this core's live FPU state to its owner TCB
             // before idling. The just-blocked thread owns the FPU here;
             // if it is later migrated off this (now idle) core,

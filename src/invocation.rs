@@ -5744,6 +5744,12 @@ fn decode_tcb(
                     TCB_DEBUG_NONE
                 };
                 let t = s.scheduler.slab.get(id);
+                // #589: the Executive's exact primary wait probe names its physical worker
+                // and Reply. Watch only a still-queued, schedulable target through the next
+                // genuine no-thread idle entry; the query remains otherwise observational.
+                if args.a2 != 0 && t.is_schedulable() && t.enqueued {
+                    s.scheduler.arm_idle_watch(id, args.a2);
+                }
                 let cspace_idx = debug_cspace_index(t);
                 let fault_slot = debug_tcb_fault_slot(s, cspace_idx);
                 let queue_top_priority = s.scheduler.nodes[t.affinity as usize].queues

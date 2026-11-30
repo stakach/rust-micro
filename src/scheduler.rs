@@ -19,6 +19,40 @@
 //! the caller is expected to switch to it.
 
 use crate::tcb::{Tcb, TcbId, TcbSlab, ThreadStateType, MAX_PRIORITY, MAX_TCBS, NUM_PRIORITIES};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// Temporary #589 diagnostic. A physical TCB debug query with a Reply cap arms one exact
+// provider; the next actual no-thread idle entry reports its state without changing selection.
+static IDLE_WATCH_TCB: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_CPU: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_REPLY: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_SELECTED: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_ENTERED: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static IDLE_WATCH_LAST_BLOCK: AtomicU64 = AtomicU64::new(u64::MAX);
+static IDLE_WATCH_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct IdleWatchSnapshot {
+    pub target: TcbId,
+    pub reply: u64,
+    pub selected: u64,
+    pub entered: u64,
+    pub blocked: u64,
+    pub last_block: u64,
+    pub state: ThreadStateType,
+    pub schedulable: bool,
+    pub enqueued: bool,
+    pub priority: u8,
+    pub sc: Option<u16>,
+    pub active_sc: Option<u16>,
+    pub execution_hold: u64,
+    pub affinity: u32,
+    pub domain: u8,
+    pub cpu: u32,
+    pub current: Option<TcbId>,
+    pub current_domain: u8,
+    pub queue_top: Option<u8>,
+}
 
 // ---------------------------------------------------------------------------
 // Priority bitmap. 256 priorities packed into four u64s, indexed
@@ -609,6 +643,52 @@ impl Scheduler {
 
     // -- per-CPU accessors ---------------------------------------------------
 
+    /// Arm one read-only observation from an authenticated TCB debug query. Zero means no
+    /// watch; TCB ids are stored plus one so the first slab entry remains representable.
+    pub(crate) fn arm_idle_watch(&self, target: TcbId, reply: u64) {
+        IDLE_WATCH_SELECTED.store(0, Ordering::Relaxed);
+        IDLE_WATCH_ENTERED.store(0, Ordering::Relaxed);
+        IDLE_WATCH_BLOCKED.store(0, Ordering::Relaxed);
+        IDLE_WATCH_LAST_BLOCK.store(u64::MAX, Ordering::Relaxed);
+        IDLE_WATCH_CPU.store(u64::from(crate::arch::get_cpu_id()), Ordering::Relaxed);
+        IDLE_WATCH_REPLY.store(reply, Ordering::Relaxed);
+        IDLE_WATCH_TCB.store(u64::from(target.0) + 1, Ordering::Relaxed);
+    }
+
+    /// Consume the latest watch only when the syscall dispatcher actually found no thread.
+    /// This inspects the slab and queue under the caller's scheduler lock; it never chooses.
+    pub(crate) fn take_idle_watch_snapshot(&self) -> Option<IdleWatchSnapshot> {
+        let cpu = crate::arch::get_cpu_id() as usize;
+        if IDLE_WATCH_CPU.load(Ordering::Relaxed) != cpu as u64 { return None; }
+        let encoded = IDLE_WATCH_TCB.swap(0, Ordering::Relaxed);
+        if encoded == 0 { return None; }
+        let report = IDLE_WATCH_REPORTS.fetch_add(1, Ordering::Relaxed) + 1;
+        if report > 16 && !report.is_power_of_two() { return None; }
+        let target = TcbId((encoded - 1) as u16);
+        let t = self.slab.try_get(target)?;
+        Some(IdleWatchSnapshot {
+            target,
+            reply: IDLE_WATCH_REPLY.load(Ordering::Relaxed),
+            selected: IDLE_WATCH_SELECTED.load(Ordering::Relaxed),
+            entered: IDLE_WATCH_ENTERED.load(Ordering::Relaxed),
+            blocked: IDLE_WATCH_BLOCKED.load(Ordering::Relaxed),
+            last_block: IDLE_WATCH_LAST_BLOCK.load(Ordering::Relaxed),
+            state: t.state,
+            schedulable: t.is_schedulable(),
+            enqueued: t.enqueued,
+            priority: t.priority,
+            sc: t.sc,
+            active_sc: t.active_sc,
+            execution_hold: t.execution_hold,
+            affinity: t.affinity,
+            domain: t.domain,
+            cpu: cpu as u32,
+            current: self.nodes[cpu].current,
+            current_domain: self.cur_domain,
+            queue_top: self.nodes[cpu].queues[self.cur_domain as usize].peek_highest(),
+        })
+    }
+
     /// Read this CPU's `current` thread. Convenience for the common
     /// case where callers run on the BKL holder.
     #[inline]
@@ -620,6 +700,9 @@ impl Scheduler {
     #[inline]
     pub fn set_current(&mut self, val: Option<TcbId>) {
         let cpu = crate::arch::get_cpu_id() as usize;
+        if val.is_some_and(|id| IDLE_WATCH_TCB.load(Ordering::Relaxed) == u64::from(id.0) + 1) {
+            IDLE_WATCH_SELECTED.fetch_add(1, Ordering::Relaxed);
+        }
         self.nodes[cpu].current = val;
     }
 
@@ -634,6 +717,9 @@ impl Scheduler {
     pub fn set_active_user(&mut self, val: Option<TcbId>) {
         assert!(val.is_none_or(|id| !self.slab.get(id).execution_held()),
             "held TCB cannot enter user mode");
+        if val.is_some_and(|id| IDLE_WATCH_TCB.load(Ordering::Relaxed) == u64::from(id.0) + 1) {
+            IDLE_WATCH_ENTERED.fetch_add(1, Ordering::Relaxed);
+        }
         let cpu = crate::arch::get_cpu_id() as usize;
         self.nodes[cpu].active_user = val;
     }
@@ -1081,6 +1167,10 @@ impl Scheduler {
         let dom = self.slab.get(id).domain as usize;
         self.nodes[cpu].queues[dom].dequeue(&mut self.slab, id);
         self.slab.get_mut(id).state = new_state;
+        if IDLE_WATCH_TCB.load(Ordering::Relaxed) == u64::from(id.0) + 1 {
+            IDLE_WATCH_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            IDLE_WATCH_LAST_BLOCK.store(new_state as u64, Ordering::Relaxed);
+        }
         // If the blocked thread was current on any CPU, clear it
         // there. Today only the affinity CPU could have it as
         // current, but loop over all to be safe against migrations.
