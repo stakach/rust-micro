@@ -5511,7 +5511,7 @@ fn debug_cspace_index(t: &crate::tcb::Tcb) -> Word {
 
 /// Raw Call Reply identity plus a receiver only when both sides still name this Call.
 /// Inconsistent state is diagnostic data, never a reason to panic in debug inspection.
-fn debug_call_reply(s: &KernelState, id: TcbId) -> [Word; 5] {
+pub(crate) fn debug_call_reply(s: &KernelState, id: TcbId) -> [Word; 5] {
     use crate::reply::ReplyNode;
     let t = s.scheduler.slab.get(id);
     let Some(node) = t.call_reply else {

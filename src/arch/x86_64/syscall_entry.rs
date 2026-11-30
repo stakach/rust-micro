@@ -64,7 +64,7 @@ fn hook_debug_number(mut value: u64) {
     }
 }
 
-fn trace_idle_watch(snapshot: crate::scheduler::IdleWatchSnapshot) {
+fn trace_idle_watch(s: &crate::kernel::KernelState, snapshot: crate::scheduler::IdleWatchSnapshot) {
     crate::arch::log("[idle-watch] target/reply/selected/entered/blocked/last-block/state/sched/enq/prio/sc/active-sc/hold/aff/dom/cpu/current/curdom/qtop=");
     for (index, value) in [
         u64::from(snapshot.target.0), snapshot.reply, snapshot.selected, snapshot.entered,
@@ -81,6 +81,31 @@ fn trace_idle_watch(snapshot: crate::scheduler::IdleWatchSnapshot) {
         hook_debug_number(value);
     }
     crate::arch::log("\n");
+    if snapshot.state == crate::tcb::ThreadStateType::BlockedOnReply {
+        // An admitted Call blocked this exact provider after the root's pre-idle
+        // snapshot. Observe its reciprocal receiver without changing selection.
+        let call = crate::invocation::debug_call_reply(s, snapshot.target);
+        let receiver = if call[2] <= u16::MAX as u64 {
+            s.scheduler.slab.try_get(crate::tcb::TcbId(call[2] as u16))
+        } else {
+            None
+        };
+        let receiver_state = receiver.map_or([u64::MAX; 4], |tcb| [
+            u64::from(tcb.is_schedulable()), u64::from(tcb.enqueued),
+            tcb.sc.map_or(u64::MAX, u64::from),
+            tcb.active_sc.map_or(u64::MAX, u64::from),
+        ]);
+        crate::arch::log("[idle-watch-reply] target/reply/kind/index/receiver/cspace/state/sched/enq/sc/active-sc=");
+        for (index, value) in [
+            u64::from(snapshot.target.0), snapshot.reply,
+            call[0], call[1], call[2], call[3], call[4],
+            receiver_state[0], receiver_state[1], receiver_state[2], receiver_state[3],
+        ].into_iter().enumerate() {
+            if index != 0 { crate::arch::log("/"); }
+            hook_debug_number(value);
+        }
+        crate::arch::log("\n");
+    }
 }
 
 fn trace_hook_debug_return(stage: &'static str, invoker: Option<crate::tcb::TcbId>) {
@@ -1538,7 +1563,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             // state and shouldn't sit in a wait-for-IRQ loop.
             let _ = result;
             if let Some(snapshot) = s.scheduler.take_idle_watch_snapshot() {
-                trace_idle_watch(snapshot);
+                trace_idle_watch(s, snapshot);
             }
             // SMP: flush this core's live FPU state to its owner TCB
             // before idling. The just-blocked thread owns the FPU here;
