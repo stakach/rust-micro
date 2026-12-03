@@ -45,7 +45,7 @@ if [ -f .tmp/hive.dat ]; then
   fi
   IMAGE_PROFILE=$(tr -d '\r\n' < "$IMAGE_PROFILE_MARKER")
   case "$IMAGE_PROFILE" in
-    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|win32k-seh-probe|processor-probe|class-output-probe) ;;
+    production|pending-start|live-device-action|seh-driver|seh-terminal-unhandled|seh-terminal-exit|mup-provider|source-irp-integration|file-acceptance|font-cleanup|focus-observer|win32k-seh-probe|processor-probe|class-output-probe) ;;
     *)
       echo "error: unsupported staged image profile: $IMAGE_PROFILE" >&2
       exit 1
@@ -323,6 +323,19 @@ if [ -d "$FIXTURES" ]; then
     done
     for name in font_run_setup font_acceptance; do
       stage_file "../.tmp/native-font-cleanup/$name.exe" "$ESP_STAGE/Windows/system32/$name.exe"
+    done
+  fi
+
+  if [ "$IMAGE_PROFILE" = focus-observer ]; then
+    for name in focus_run_setup focus_observer; do
+      FOCUS_OBSERVER=../.tmp/native-focus-observer/$name.exe
+      if [ ! -s "$FOCUS_OBSERVER" ]; then
+        echo "error: focus observer missing at $FOCUS_OBSERVER - run tests/native/focus_observer/build.sh" >&2
+        exit 1
+      fi
+    done
+    for name in focus_run_setup focus_observer; do
+      stage_file "../.tmp/native-focus-observer/$name.exe" "$ESP_STAGE/Windows/system32/$name.exe"
     done
   fi
 
