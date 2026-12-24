@@ -128,6 +128,7 @@ mod frame_mapping_specs {
         retirement_specs::run();
         unsafe {
             vspace_query_reports_exact_live_leaf_presence();
+            vspace_synchronization_reaches_every_resident_processor();
             permissions_and_replacement();
             unmap_preserves_pat_leaf_semantics();
             zero_address_retains_mapping();
@@ -205,6 +206,44 @@ mod frame_mapping_specs {
             assert_eq!(query(VA + span), 0, "query crossed a large leaf boundary");
             f.finish();
         }
+    }
+
+    /// The invocation returns only once every processor that may run the VSpace has executed a
+    /// serializing instruction. `AssumeRemoteUserTranslations` makes that every online one.
+    unsafe fn vspace_synchronization_reaches_every_resident_processor() {
+        const REQUEST: u64 = (InvocationLabel::X86VSpaceSynchronizeProcessors as u64) << 12;
+        let f = Fixture::new(FrameSize::Small, VA);
+        f.upstream(1, 3, 0, f.root, VA).unwrap();
+        let leaf = f.leaf.read();
+        let synchronize = |root: Cap, request: u64| {
+            let args = SyscallArgs { a1: request, ..Default::default() };
+            decode_invocation(root, &args, f.invoker)
+        };
+
+        let (online, before, _) = crate::smp::retirement_spec_snapshot();
+        synchronize(f.root, REQUEST).unwrap();
+        let (_, after, active) = crate::smp::retirement_spec_snapshot();
+        assert!(!active, "every acknowledgement arrived before the reply");
+        for cpu in 0..crate::smp::MAX_CPUS {
+            let expected = u32::from(online & (1 << cpu) != 0);
+            assert_eq!(after[cpu] - before[cpu], expected, "cpu {cpu}");
+        }
+        assert_eq!(f.leaf.read(), leaf, "no mapping changed");
+        assert_eq!(KERNEL.get().scheduler.slab.get(f.invoker).ipc_length, 0);
+
+        let root_ptr = match f.other_root {
+            Cap::PML4 { ptr, .. } => ptr,
+            _ => unreachable!(),
+        };
+        let forged = Cap::PML4 { ptr: root_ptr, mapped: true, asid: ASID };
+        assert!(synchronize(forged, REQUEST).is_err(), "mismatched ASID/root was accepted");
+        let unassigned = Cap::PML4 { ptr: root_ptr, mapped: false, asid: 0 };
+        assert!(synchronize(unassigned, REQUEST).is_err(), "an unassigned root was accepted");
+        for malformed in [REQUEST | 1, REQUEST | (1 << 7)] {
+            assert!(synchronize(f.root, malformed).is_err(), "a malformed request was accepted");
+        }
+        assert_eq!(crate::smp::retirement_spec_snapshot().1, after, "a refusal has no effect");
+        f.finish();
     }
 
     unsafe fn permissions_and_replacement() {
