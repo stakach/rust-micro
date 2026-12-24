@@ -77,3 +77,9 @@
         <param dir="in" name="reply" type="seL4_CPtr" description="Reply cap offered to the worker."/>
     </method>
 </interface>
+<interface name="seL4_X86_VSpace_Processors" manual_name="x86 virtual address space processors">
+    <method id="X86VSpaceSynchronizeProcessors" name="SynchronizeProcessors" manual_name="Synchronize Processors" manual_label="x86_vspace_synchronizeprocessors">
+        <brief>Make every processor that may run in this live VSpace pass a serializing instruction.</brief>
+        <description>Exact zero-word request without extra caps. Returns zero words, after the calling processor and every other processor that may be executing in this VSpace have each executed a serializing instruction and acknowledged it. All stores those processors made earlier are then visible to every processor. No mapping, scheduling or IPC state changes. The processors' cached translations are discarded as a side effect.</description>
+    </method>
+</interface>

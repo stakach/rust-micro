@@ -295,30 +295,67 @@ fn decode_x86_vspace(
     args: &SyscallArgs,
     invoker: TcbId,
 ) -> KResult<()> {
-    if label != InvocationLabel::X86VSpaceQueryPage {
-        return Err(KException::SyscallError(SyscallError::new(
+    match label {
+        InvocationLabel::X86VSpaceQueryPage => decode_x86_vspace_query_page(target, args, invoker),
+        InvocationLabel::X86VSpaceSynchronizeProcessors => {
+            decode_x86_vspace_synchronize_processors(target, args, invoker)
+        }
+        _ => Err(KException::SyscallError(SyscallError::new(
             seL4_Error::seL4_IllegalOperation,
+        ))),
+    }
+}
+
+/// The physical root a VSpace capability names, while its ASID still belongs to that root.
+#[cfg(target_arch = "x86_64")]
+fn live_x86_vspace_root(target: Cap) -> KResult<u64> {
+    match target {
+        Cap::PML4 { ptr, mapped: true, asid }
+            if asid != 0 && pml4_paddr_for_asid(asid) == ptr.addr() =>
+        {
+            Ok(ptr.addr())
+        }
+        _ => Err(KException::SyscallError(SyscallError::new(
+            seL4_Error::seL4_InvalidCapability,
+        ))),
+    }
+}
+
+/// Reply only once every processor that may run this VSpace has executed a serializing
+/// instruction, so earlier stores on each of them are visible to all. No mapping changes.
+#[cfg(target_arch = "x86_64")]
+fn decode_x86_vspace_synchronize_processors(
+    target: Cap,
+    args: &SyscallArgs,
+    invoker: TcbId,
+) -> KResult<()> {
+    let info = crate::types::seL4_MessageInfo_t { words: [args.a1] };
+    if info.length() != 0 || info.extra_caps() != 0 {
+        return Err(KException::SyscallError(SyscallError::new(
+            seL4_Error::seL4_InvalidArgument,
         )));
     }
+    let root = live_x86_vspace_root(target)?;
+    crate::smp::retire_vspace_translations(root);
+    unsafe {
+        KERNEL.get().scheduler.slab.get_mut(invoker).ipc_length = 0;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn decode_x86_vspace_query_page(
+    target: Cap,
+    args: &SyscallArgs,
+    invoker: TcbId,
+) -> KResult<()> {
     let info = crate::types::seL4_MessageInfo_t { words: [args.a1] };
     if info.length() < 1 {
         return Err(KException::SyscallError(SyscallError::new(
             seL4_Error::seL4_TruncatedMessage,
         )));
     }
-    let (root, asid) = match target {
-        Cap::PML4 { ptr, mapped: true, asid } if asid != 0 => (ptr.addr(), asid),
-        _ => {
-            return Err(KException::SyscallError(SyscallError::new(
-                seL4_Error::seL4_InvalidCapability,
-            )))
-        }
-    };
-    if pml4_paddr_for_asid(asid) != root {
-        return Err(KException::SyscallError(SyscallError::new(
-            seL4_Error::seL4_InvalidCapability,
-        )));
-    }
+    let root = live_x86_vspace_root(target)?;
 
     // Only the public user half and its explicitly admitted KUSER leaf may
     // be inspected through this invocation. A caller cannot probe the kernel
