@@ -319,6 +319,8 @@ fn bsp_main_big_stack() -> ! {
     #[cfg(target_arch = "x86_64")]
     {
         crate::arch::x86_64::paging::install_kernel_page_tables();
+        #[cfg(feature = "debug-ring")]
+        crate::arch::x86_64::serial::start_debug_ring();
         unsafe {
             crate::arch::x86_64::ioapic::initialize(
                 crate::simpleboot::acpi_table_address(),

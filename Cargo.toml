@@ -16,6 +16,9 @@ arch-x86_64 = []
 arch-aarch64 = []
 # Hosted QEMU keeps kernel diagnostics off COM1 so an NT serial driver owns the UART.
 qemu-debugcon = []
+# Keep diagnostics in a memory ring that the host reads, once its address is announced on the
+# port. Only for a runner that reads the ring: nothing more reaches the port.
+debug-ring = []
 # Mixed-Criticality Systems is the only scheduler model. The
 # `mcs` cargo feature is retained as a no-op so existing
 # `--features mcs` invocations don't break; nothing is gated on

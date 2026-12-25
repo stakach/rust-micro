@@ -16,6 +16,8 @@ on:
       - "tests/vtd_retirement.rs"
       - "src/idle_log_budget.rs"
       - "tests/idle_log_budget.rs"
+      - "src/arch/x86_64/debug_ring.rs"
+      - "tests/debug_ring.rs"
       - "src/arch/x86_64/exceptions.rs"
       - "src/arch/x86_64/ioapic.rs"
       - "src/arch/x86_64/paging.rs"
@@ -50,6 +52,8 @@ on:
       - "tests/vtd_retirement.rs"
       - "src/idle_log_budget.rs"
       - "tests/idle_log_budget.rs"
+      - "src/arch/x86_64/debug_ring.rs"
+      - "tests/debug_ring.rs"
       - "src/arch/x86_64/exceptions.rs"
       - "src/arch/x86_64/ioapic.rs"
       - "src/arch/x86_64/paging.rs"
@@ -95,6 +99,10 @@ jobs:
         run: |
           rustc --edition 2021 --test tests/idle_log_budget.rs -o /tmp/kernel-idle-log-budget-tests
           /tmp/kernel-idle-log-budget-tests
+      - name: Test the debug output ring
+        run: |
+          rustc --edition 2021 --test tests/debug_ring.rs -o /tmp/kernel-debug-ring-tests
+          /tmp/kernel-debug-ring-tests
       - name: Test the VT-d retirement ordering
         run: |
           rustc --edition 2021 --test tests/vtd_retirement.rs -o /tmp/kernel-vtd-retirement-tests

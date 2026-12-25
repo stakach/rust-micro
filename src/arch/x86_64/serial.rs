@@ -5,6 +5,25 @@ const SERIAL_WRITE_SPIN_LIMIT: usize = 256;
 #[cfg(feature = "qemu-debugcon")]
 const DEBUGCON_PORT: u16 = 0xE9;
 
+#[cfg(feature = "debug-ring")]
+static RING: super::debug_ring::DebugRing<{ 1 << 20 }> = super::debug_ring::DebugRing::new();
+#[cfg(feature = "debug-ring")]
+static RING_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Announce the ring on the port and send all later output to it. The kernel's physical offset
+/// must be known, so this follows `install_kernel_page_tables`.
+#[cfg(feature = "debug-ring")]
+pub fn start_debug_ring() {
+    let paddr = super::paging::kernel_virt_to_phys(&RING as *const _ as u64);
+    log("[debug-ring] paddr=0x");
+    for shift in (0..16).rev() {
+        let digit = b"0123456789abcdef"[(paddr >> (shift * 4)) as usize & 0xF];
+        log(core::str::from_utf8(&[digit]).unwrap_or("?"));
+    }
+    log(" bytes=1048576\n");
+    RING_STARTED.store(true, core::sync::atomic::Ordering::Release);
+}
+
 pub fn init_serial() {
     #[cfg(not(feature = "qemu-debugcon"))]
     init_uart();
@@ -23,6 +42,13 @@ fn init_uart() {
 }
 
 pub fn log(msg: &str) {
+    #[cfg(feature = "debug-ring")]
+    if RING_STARTED.load(core::sync::atomic::Ordering::Acquire) {
+        for byte in msg.bytes() {
+            RING.put(byte);
+        }
+        return;
+    }
     for byte in msg.bytes() {
         unsafe {
             #[cfg(feature = "qemu-debugcon")]
