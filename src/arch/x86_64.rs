@@ -1,4 +1,5 @@
 pub mod serial;
+mod uart16550;
 
 #[cfg(any(feature = "spec", feature = "extern-rootserver"))]
 pub mod qemu;

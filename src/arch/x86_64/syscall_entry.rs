@@ -1018,7 +1018,12 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
 
         fn put_record(&mut self, bytes: &[u8]) {
             let started = super::debug_output_cost::start();
-            for &byte in bytes { self.put_byte(byte); }
+            // As for a single byte, only ASCII reaches the log.
+            for text in bytes.split(|byte| !byte.is_ascii()) {
+                if let Ok(text) = core::str::from_utf8(text) {
+                    arch::log(text);
+                }
+            }
             super::debug_output_cost::finish(
                 super::debug_output_cost::Channel::Record,
                 started,
