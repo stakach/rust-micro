@@ -1,0 +1,82 @@
+--- simpleboot.c
++++ simpleboot.c
+@@ -985,0 +986,45 @@
++    }
++}
++
++#ifndef __WIN32__
++/**
++ * LIBERNT_NTFS_NAME_ORDER: compare two names as NTFS collates them, by upper-cased characters
++ */
++int name_order(const void *a, const void *b)
++{
++    const unsigned char *x = *(const unsigned char * const *)a, *y = *(const unsigned char * const *)b;
++    int c, d;
++
++    do {
++        c = *x++; d = *y++;
++        if(c >= 'a' && c <= 'z') c -= 'a' - 'A';
++        if(d >= 'a' && d <= 'z') d -= 'a' - 'A';
++    } while(c && c == d);
++    return c - d;
++}
++
++/**
++ * Read the names in a directory in NTFS order, so that the volume lists them like the NTFS volume
++ * they came from and does not depend on the build host's file system
++ */
++char **list_directory(char *directory, int *count)
++{
++    DIR *dir;
++    struct dirent *ent;
++    char **names = NULL, **grown;
++    int capacity = 0;
++
++    *count = 0;
++    if((dir = opendir(directory)) == NULL) return NULL;
++    while((ent = readdir(dir)) != NULL) {
++        if(!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
++        if(names == NULL || *count == capacity) {
++            capacity += 256;
++            grown = (char**)realloc(names, capacity * sizeof(char*));
++            if(!grown) { fprintf(stderr, "simpleboot: unable to allocate memory\r\n"); exit(1); }
++            names = grown;
++        }
++        if(!(names[*count] = (char*)malloc(strlen(ent->d_name) + 1))) {
++            fprintf(stderr, "simpleboot: unable to allocate memory\r\n"); exit(1);
++        }
++        strcpy(names[(*count)++], ent->d_name);
+@@ -986,0 +1032,6 @@
++    closedir(dir);
++    if(names == NULL && !(names = (char**)malloc(sizeof(char*)))) {
++        fprintf(stderr, "simpleboot: unable to allocate memory\r\n"); exit(1);
++    }
++    qsort(names, *count, sizeof(char*), name_order);
++    return names;
+@@ -987,0 +1039 @@
++#endif
+@@ -999,2 +1051,2 @@
+-    DIR *dir;
+-    struct dirent *ent;
++    char **names, *name;
++    int i, count;
+@@ -1041 +1093 @@
+-    if((dir = opendir(directory)) != NULL) {
++    if((names = list_directory(directory, &count)) != NULL) {
+@@ -1043,2 +1095,2 @@
+-        while((ent = readdir(dir)) != NULL) {
+-            if(!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
++        for(i = 0; i < count; free(name), i++) {
++            name = names[i];
+@@ -1046 +1098 @@
+-            strncat(full + parent, ent->d_name, sizeof(full)-parent-1);
++            strncat(full + parent, name, sizeof(full)-parent-1);
+@@ -1051 +1103 @@
+-                for(s = ent->d_name; *s; s++)
++                for(s = name; *s; s++)
+@@ -1060 +1112 @@
+-                dirsize += (((s - ent->d_name + 12) / 13) + 1) * 32;
++                dirsize += (((s - name + 12) / 13) + 1) * 32;
+@@ -1073 +1125 @@
+-        closedir(dir);
++        free(names);
