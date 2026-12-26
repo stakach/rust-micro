@@ -135,6 +135,11 @@ PY
   # checked source patch before building the host image creator.
   patch -d "$SIMPLEBOOT_SRC_DIR" -p0 < scripts/patches/simpleboot-fat-allocation.patch >&2 || return 1
 
+  # Setup takes the first of two INFs that rank equally, so directory order is
+  # behaviour. Upstream keeps the build host's readdir order; LiberNT's own
+  # volume is NTFS, which lists names in order.
+  patch -d "$SIMPLEBOOT_SRC_DIR" -p0 < scripts/patches/simpleboot-directory-order.patch >&2 || return 1
+
   echo "building Simpleboot image creator from verified source..." >&2
   (
     cd "$SIMPLEBOOT_SRC_DIR"
