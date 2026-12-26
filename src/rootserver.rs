@@ -131,10 +131,11 @@ pub unsafe fn reset_page_pool() {
 pub(crate) const ROOTSERVER_STACK_PAGES: u64 = 16;
 /// The external NT executive root task has deep loader, service-dispatch, hosted-driver and
 /// user-callback chains. A pinned LiberNT keyboard START boot reached the guard below the former
-/// 128-page stack, after earlier nested work had already used roughly 477 KiB. Preserve both
-/// guard pages and provide room for the bounded nested dispatcher frames.
+/// 128-page stack, after earlier nested work had already used roughly 477 KiB, and a later boot
+/// overflowed 256 pages with three nested dispatches of about 130 KiB each. The executive stops
+/// nesting optional work when 256 KiB are left; this size keeps ordinary nesting well above that.
 #[cfg(feature = "extern-rootserver")]
-pub(crate) const ROOTSERVER_STACK_PAGES: u64 = 256;
+pub(crate) const ROOTSERVER_STACK_PAGES: u64 = 512;
 /// IPC buffer, BootInfo page, and its extension page are mapped after the stack.
 pub(crate) const ROOTSERVER_AUX_PAGES: u64 = 3;
 
