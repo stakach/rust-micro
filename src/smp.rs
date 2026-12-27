@@ -455,6 +455,25 @@ pub(crate) fn retirement_spec_snapshot() -> (u32, [u32; MAX_CPUS], bool) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn flush_local_translations(cpu: AcquisitionCpu, flush: LocalFlush) {
+    match flush {
+        LocalFlush::Nothing => return,
+        // Covers every size of page, and all paging-structure caches of the loaded root.
+        LocalFlush::Page(vaddr) => unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        },
+        // The same root again, so the residency record stays exact.
+        LocalFlush::User => unsafe {
+            core::arch::asm!("mov {cr3}, cr3", "mov cr3, {cr3}", cr3 = out(reg) _,
+                options(nostack, preserves_flags));
+        },
+        LocalFlush::Everything => return flush_retired_translations(cpu),
+    }
+    #[cfg(feature = "spec")]
+    RETIREMENT_FLUSHES[cpu.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "x86_64")]
 fn flush_retired_translations(cpu: AcquisitionCpu) {
     #[cfg(not(feature = "spec"))]
     let _ = cpu;
@@ -497,31 +516,43 @@ mod translation_residency;
 #[cfg(target_arch = "x86_64")]
 pub use translation_residency::load_root;
 #[cfg(all(target_arch = "x86_64", feature = "spec"))]
-pub use translation_residency::AssumeRemoteUserTranslations;
+pub use translation_residency::AssumeUserTranslations;
 #[cfg(target_arch = "x86_64")]
-use translation_residency::RetirementScope;
+use translation_residency::{LocalFlush, RetirementScope};
 
 /// Synchronous translation retirement for root withdrawal, unmap, or mapping replacement. The caller
 /// holds BKL, or is in the pre-user quiescent bootstrap/spec phase. It may hold a mutable TCB
 /// borrow: no scheduler access occurs here. One batch must finish before another can begin.
 #[cfg(target_arch = "x86_64")]
 pub fn retire_vspace_translations(pml4_paddr: u64) {
+    retire_translations(vspace_scope(pml4_paddr), None);
+}
+
+/// Retire the translation of one frame, of any size, that was mapped at `vaddr`. The paging
+/// structures above it are unchanged. Otherwise as [`retire_vspace_translations`].
+#[cfg(target_arch = "x86_64")]
+pub fn retire_page_translation(pml4_paddr: u64, vaddr: u64) {
+    retire_translations(vspace_scope(pml4_paddr), Some(vaddr));
+}
+
+#[cfg(target_arch = "x86_64")]
+fn vspace_scope(pml4_paddr: u64) -> RetirementScope {
     assert!(pml4_paddr != 0 && pml4_paddr & 0xfff == 0);
-    let kernel_root = crate::arch::x86_64::paging::kernel_root_cr3();
-    retire_translations(RetirementScope::for_root(pml4_paddr, kernel_root));
+    RetirementScope::for_root(pml4_paddr, crate::arch::x86_64::paging::kernel_root_cr3())
 }
 
 /// Retire all contexts after physical paging-table withdrawal, including when the recorded
 /// root is no longer available. The same BKL/bootstrap and synchronous ACK contract applies.
 #[cfg(target_arch = "x86_64")]
 pub fn retire_all_translations() {
-    retire_translations(RetirementScope::AnyUserRoot);
+    retire_translations(RetirementScope::AnyUserRoot, None);
 }
 
-/// Flush locally, then wait for every other CPU that may cache a covered user translation.
+/// Flush locally what this CPU may hold, then wait for every other CPU that may cache a covered
+/// user translation.
 /// A CPU parked on the kernel root caches none and is not interrupted. Returns the targets.
 #[cfg(target_arch = "x86_64")]
-fn retire_translations(scope: RetirementScope) -> u32 {
+fn retire_translations(scope: RetirementScope, page: Option<u64>) -> u32 {
     assert!(!RETIREMENT_ACTIVE.swap(true, Ordering::AcqRel),
         "reentrant or concurrent translation retirement shootdown");
     let me = AcquisitionCpu::sample(crate::arch::get_cpu_id, MAX_CPUS);
@@ -537,7 +568,8 @@ fn retire_translations(scope: RetirementScope) -> u32 {
             crate::arch::x86_64::lapic::send_ipi(cpu as u8, IPI_VECTOR);
         }
     }
-    flush_retired_translations(me);
+    flush_local_translations(me, translation_residency::local_flush(
+        resident[me.index()], scope, page));
     for cpu in 0..MAX_CPUS as u32 {
         if targets & (1 << cpu) != 0 {
             while !RETIREMENT_MAILBOXES[cpu as usize].completed() {
@@ -792,7 +824,7 @@ pub mod spec {
             }
         }
         let before = flushes();
-        assert_eq!(retire_translations(RetirementScope::AnyUserRoot), 0,
+        assert_eq!(retire_translations(RetirementScope::AnyUserRoot, None), 0,
             "CPUs halted on the kernel root are not interrupted");
         for cpu in 0..MAX_CPUS {
             if targets & (1 << cpu) != 0 {
@@ -802,18 +834,19 @@ pub mod spec {
             }
         }
         // Both requests must receive real remote flush ACKs.
-        assert_eq!(retire_translations(RetirementScope::Root(vspace)), targets);
+        assert_eq!(retire_translations(RetirementScope::Root(vspace), None), targets);
         while BKL_WAITERS.load(Ordering::Acquire) & targets != targets {
             core::hint::spin_loop();
         }
         // APs are now waiting for our BKL with IF clear. This second request can complete only
         // through the lock-independent service in their acquisition loop, not their IPI ISR.
         retire_vspace_translations(vspace);
-        assert_eq!(retire_translations(RetirementScope::Root(other)), 0,
+        assert_eq!(retire_translations(RetirementScope::Root(other), None), 0,
             "another VSpace's retirement skips CPUs that hold only this one");
         for cpu in 0..MAX_CPUS {
             if online & (1 << cpu) != 0 {
-                let local = if cpu as u32 == me { 4 } else { 2 };
+                // This CPU runs on the kernel root and holds nothing of either VSpace.
+                let local = if cpu as u32 == me { 0 } else { 2 };
                 assert_eq!(flushes()[cpu], before[cpu] + local);
             }
             if targets & (1 << cpu) != 0 {
@@ -901,7 +934,7 @@ pub mod spec {
         let before: [u32; MAX_CPUS] =
             core::array::from_fn(|cpu| RETIREMENT_FLUSHES[cpu].load(Ordering::Acquire));
         let targets = retire_translations(RetirementScope::for_root(
-            root, crate::arch::x86_64::paging::kernel_root_cr3()));
+            root, crate::arch::x86_64::paging::kernel_root_cr3()), None);
         assert_ne!(targets & 0b10, 0, "the CPU running the VSpace must be flushed");
         for cpu in 0..MAX_CPUS as u32 {
             if online & (1 << cpu) == 0 {
@@ -909,7 +942,11 @@ pub mod spec {
             }
             let flushed = RETIREMENT_FLUSHES[cpu as usize].load(Ordering::Acquire)
                 - before[cpu as usize];
-            let expected = (cpu == me || targets & (1 << cpu) != 0) as u32;
+            let expected = if cpu == me {
+                (translation_residency::resident(me as usize) == root) as u32
+            } else {
+                (targets & (1 << cpu) != 0) as u32
+            };
             assert_eq!(flushed, expected, "a CPU flushes exactly when it may hold the root");
         }
         bkl_release();

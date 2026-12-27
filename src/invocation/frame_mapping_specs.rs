@@ -209,7 +209,7 @@ mod frame_mapping_specs {
     }
 
     /// The invocation returns only once every processor that may run the VSpace has executed a
-    /// serializing instruction. `AssumeRemoteUserTranslations` makes that every online one.
+    /// serializing instruction. `AssumeUserTranslations` makes that every online one.
     unsafe fn vspace_synchronization_reaches_every_resident_processor() {
         const REQUEST: u64 = (InvocationLabel::X86VSpaceSynchronizeProcessors as u64) << 12;
         let f = Fixture::new(FrameSize::Small, VA);

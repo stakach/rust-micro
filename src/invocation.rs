@@ -323,6 +323,7 @@ fn live_x86_vspace_root(target: Cap) -> KResult<u64> {
 
 /// Reply only once every processor that may run this VSpace has executed a serializing
 /// instruction, so earlier stores on each of them are visible to all. No mapping changes.
+/// A processor that does not hold the VSpace must load CR3 to run it, which serializes too.
 #[cfg(target_arch = "x86_64")]
 fn decode_x86_vspace_synchronize_processors(
     target: Cap,
@@ -813,7 +814,7 @@ fn decode_frame_map(target: Cap, args: &SyscallArgs, invoker: TcbId) -> KResult<
     // Intel SDM 4.10.4.3 permits absent-to-present insertion without invalidation only because
     // prior present-to-absent withdrawals complete translation retirement before returning.
     if result == Ok(usermode::FrameMappingMutation::ReplacedPresent) {
-        crate::smp::retire_vspace_translations(root);
+        crate::smp::retire_page_translation(root, vaddr);
     }
     Ok(())
 }
@@ -1006,7 +1007,7 @@ fn decode_frame_unmap(target: Cap, args: &SyscallArgs, invoker: TcbId) -> KResul
                     }
                 };
                 if unmapped {
-                    crate::smp::retire_vspace_translations(pml4_paddr);
+                    crate::smp::retire_page_translation(pml4_paddr, vaddr);
                 }
             }
         }
@@ -1989,7 +1990,7 @@ fn detach_frame_mapping(cap: &Cap) {
                     }
                 };
                 if unmapped {
-                    crate::smp::retire_vspace_translations(pml4_paddr);
+                    crate::smp::retire_page_translation(pml4_paddr, vaddr);
                 }
             }
         }
@@ -6585,7 +6586,7 @@ pub mod spec {
         let _guard = crate::spec::KernelGuard::acquire();
         // Fixture VSpaces are never loaded; keep their retirements reaching every online CPU.
         #[cfg(target_arch = "x86_64")]
-        let _remote = crate::smp::AssumeRemoteUserTranslations::new();
+        let _remote = crate::smp::AssumeUserTranslations::new();
         unsafe { KERNEL.get().scheduler.reset_queues(); }
         unsafe { INVOKER_CAP_OWNERS = Some(crate::asid::spec::RootOwners::new()); }
         arch::log("Running invocation tests...\n");

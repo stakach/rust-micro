@@ -79,6 +79,31 @@ pub(super) fn retirement_targets(
         .fold(0, |mask, cpu| mask | (1 << cpu))
 }
 
+/// How the retiring CPU discards its own stale translations.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum LocalFlush {
+    /// The changed root is not loaded here, and no translation outlives the CR3 write that
+    /// left it.
+    Nothing,
+    /// The one page at this address.
+    Page(u64),
+    /// Everything that is not global, which includes every user translation.
+    User,
+    /// Global translations as well.
+    Everything,
+}
+
+/// The least that removes what the calling CPU, whose record is `resident`, may hold of `scope`.
+/// `page` is the address of the only page that changed; without it a paging structure did.
+pub(super) fn local_flush(resident: u64, scope: RetirementScope, page: Option<u64>) -> LocalFlush {
+    match (scope, page) {
+        (RetirementScope::KernelRoot, _) => LocalFlush::Everything,
+        _ if !may_hold(resident, scope) => LocalFlush::Nothing,
+        (RetirementScope::Root(_), Some(page)) => LocalFlush::Page(page),
+        _ => LocalFlush::User,
+    }
+}
+
 /// Sample every CPU's record after the caller's page-table stores.
 pub(super) fn snapshot_after_unmap() -> [u64; MAX_CPUS] {
     fence(Ordering::SeqCst);
@@ -113,22 +138,21 @@ pub(super) fn set_resident_for_spec(cpu: usize, root: u64) {
     RESIDENT_USER_ROOT[cpu].store(root, Ordering::SeqCst);
 }
 
-/// Spec fixtures build VSpaces no CPU has loaded. While this guard lives, every other online
-/// CPU is treated as possibly caching any user root, so each retirement still exercises real
-/// remote flushes and ACKs. Records changed by an actual CR3 load are left as published.
+/// Spec fixtures build VSpaces no CPU has loaded. While this guard lives, every online CPU,
+/// also the calling one, is treated as possibly caching any user root, so each retirement still
+/// exercises its local flush and real remote flushes and ACKs. Records changed by an actual CR3 load are left as published.
 #[cfg(feature = "spec")]
-pub struct AssumeRemoteUserTranslations {
+pub struct AssumeUserTranslations {
     changed: u32,
 }
 
 #[cfg(feature = "spec")]
-impl AssumeRemoteUserTranslations {
+impl AssumeUserTranslations {
     pub fn new() -> Self {
-        let me = crate::arch::get_cpu_id();
         let online = super::ONLINE_CPUS.load(Ordering::Acquire);
         let mut changed = 0;
         for cpu in 0..MAX_CPUS as u32 {
-            if cpu != me && online & (1 << cpu) != 0
+            if online & (1 << cpu) != 0
                 && RESIDENT_USER_ROOT[cpu as usize]
                     .compare_exchange(NO_USER_ROOT, ANY_USER_ROOT, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
@@ -141,7 +165,7 @@ impl AssumeRemoteUserTranslations {
 }
 
 #[cfg(feature = "spec")]
-impl Drop for AssumeRemoteUserTranslations {
+impl Drop for AssumeUserTranslations {
     fn drop(&mut self) {
         for cpu in 0..MAX_CPUS {
             if self.changed & (1 << cpu) != 0 {
@@ -163,6 +187,7 @@ pub(super) mod spec {
     pub(in crate::smp) fn run() {
         record_tracks_last_loaded_root();
         targets_only_cpus_that_may_hold_the_root();
+        the_caller_flushes_only_what_it_may_hold();
         crate::arch::log("  retirement targets only CPUs that may cache the user root\n");
     }
 
@@ -174,6 +199,26 @@ pub(super) mod spec {
         assert_eq!(RetirementScope::for_root(A | 0x18, KERNEL), RetirementScope::Root(A));
         assert_eq!(RetirementScope::for_root(KERNEL, KERNEL), RetirementScope::KernelRoot);
         assert_eq!(RetirementScope::for_root(KERNEL, 0), RetirementScope::Root(KERNEL));
+    }
+
+    fn the_caller_flushes_only_what_it_may_hold() {
+        const PAGE: u64 = 0x7000;
+        let root = RetirementScope::Root(A);
+        for page in [None, Some(PAGE)] {
+            assert_eq!(local_flush(B, root, page), LocalFlush::Nothing);
+            assert_eq!(local_flush(NO_USER_ROOT, root, page), LocalFlush::Nothing);
+            assert_eq!(local_flush(NO_USER_ROOT, RetirementScope::AnyUserRoot, page),
+                LocalFlush::Nothing);
+            // Its translations may be global, and any root can hold them.
+            assert_eq!(local_flush(NO_USER_ROOT, RetirementScope::KernelRoot, page),
+                LocalFlush::Everything);
+            // The table may be reachable at other addresses too.
+            assert_eq!(local_flush(B, RetirementScope::AnyUserRoot, page), LocalFlush::User);
+        }
+        assert_eq!(local_flush(A, root, Some(PAGE)), LocalFlush::Page(PAGE));
+        assert_eq!(local_flush(A, root, None), LocalFlush::User);
+        assert_eq!(local_flush(ANY_USER_ROOT, root, None), LocalFlush::User);
+        crate::arch::log("  the retiring CPU flushes only what it may hold\n");
     }
 
     fn targets_only_cpus_that_may_hold_the_root() {
