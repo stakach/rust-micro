@@ -805,6 +805,9 @@ extern "C" fn handle_general_protection_fault_typed(
         let t = s.scheduler.slab.get_mut(faulter);
         t.user_context = snapshot;
         t.use_iretq_resume = true;
+        if error_code == 0 && t.is_runnable() && super::task_priority::emulate(t) {
+            resume_current_user_via_iretq(faulter);
+        }
         // UserException(number = 13 = #GP vector, code = error_code) —
         // mirrors upstream handleUserLevelFault for a user GP fault.
         // IOPORTS1000's handler only checks the label is UserException,

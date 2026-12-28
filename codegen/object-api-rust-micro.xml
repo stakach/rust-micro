@@ -83,3 +83,10 @@
         <description>Exact zero-word request without extra caps. Returns zero words, after the calling processor and every other processor that may be executing in this VSpace have each executed a serializing instruction and acknowledged it. All stores those processors made earlier are then visible to every processor. No mapping, scheduling or IPC state changes. The processors' cached translations are discarded as a side effect.</description>
     </method>
 </interface>
+<interface name="seL4_X86_TCB_TaskPriority" manual_name="x86 TCB task priority">
+    <method id="X86TCBSetTaskPriorityByte" name="SetTaskPriorityByte" manual_name="Set Task Priority Byte" manual_label="x86_tcb_settaskprioritybyte">
+        <brief>Carry out the target's CR8 accesses on a byte of its own VSpace.</brief>
+        <description>Exact one-word request without extra caps: an address in the target's VSpace, or 0 for none, which is the state of a new TCB. Returns zero words. While an address is set, a user-mode register move from or to CR8 reads or writes that byte with the access rights of the target's page tables and resumes the target. An address that is not mapped for the access, a value above 15 and every other instruction are delivered as a general protection fault, as without an address. Replacing the target's VSpace clears the address. No processor state changes, and interrupts are not masked.</description>
+        <param dir="in" name="address" type="seL4_Word" description="Address of the byte in the target's VSpace, or 0."/>
+    </method>
+</interface>

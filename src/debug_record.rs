@@ -42,6 +42,16 @@ pub fn capture_and_emit(
 pub fn translate_x86_user(
     root: u64,
     address: u64,
+    entry: impl FnMut(u64, usize) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    translate_x86_user_with(root, address, 5, entry)
+}
+
+/// As `translate_x86_user`, for leaves that carry every `needed` entry bit at each level.
+pub fn translate_x86_user_with(
+    root: u64,
+    address: u64,
+    needed: u64,
     mut entry: impl FnMut(u64, usize) -> Option<u64>,
 ) -> Option<(u64, u64)> {
     if root == 0 || root & 4095 != 0 || root & !PHYSICAL_MASK != 0 || address >= USER_END {
@@ -50,7 +60,7 @@ pub fn translate_x86_user(
     let mut table = root;
     for shift in [39u32, 30, 21, 12] {
         let value = entry(table, ((address >> shift) & 511) as usize)?;
-        if value & 5 != 5 { return None; }
+        if value & needed != needed { return None; }
         let large = value & 128 != 0;
         if shift == 39 && large { return None; }
         if shift == 12 || large {

@@ -1165,6 +1165,8 @@ pub mod spec {
         arch::log("Running syscall dispatcher tests...\n");
         #[cfg(target_arch = "x86_64")]
         crate::debug_record::spec::test_debug_record_capture();
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::x86_64::task_priority::spec::test_task_priority_byte();
         debug_putchar_emits_byte();
         unknown_syscall_becomes_fault();
         ipc_syscalls_return_invalid_cap_in_phase5();
