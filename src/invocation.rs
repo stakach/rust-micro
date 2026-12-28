@@ -35,6 +35,11 @@ mod execution_hold;
 mod reply_binding;
 #[path = "invocation/vspace_binding.rs"]
 mod vspace_binding;
+#[cfg(target_arch = "x86_64")]
+#[path = "invocation/task_priority.rs"]
+mod task_priority;
+#[cfg(all(feature = "spec", target_arch = "x86_64"))]
+pub(crate) use task_priority::invoke_for_spec as invoke_task_priority_for_spec;
 #[path = "invocation/passive_worker_unbind.rs"]
 mod passive_worker_unbind;
 
@@ -5719,6 +5724,10 @@ fn decode_tcb(
             }
             InvocationLabel::TCBQueryReplyBinding => {
                 reply_binding::invoke(s, tcb_ptr.addr(), args, invoker)
+            }
+            #[cfg(target_arch = "x86_64")]
+            InvocationLabel::X86TCBSetTaskPriorityByte => {
+                task_priority::invoke(s, tcb_ptr.addr(), args, invoker)
             }
             InvocationLabel::TCBQueryVSpaceBinding => {
                 vspace_binding::invoke(s, tcb_ptr.addr(), args, invoker)

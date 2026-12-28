@@ -87,6 +87,7 @@ pub const LBL_TCB_YIELD_TO: u64 = 76;
 pub const LBL_X86_VSPACE_QUERY_PAGE: u64 = 75;
 pub const LBL_SCHED_CONTEXT_UNBIND_PASSIVE_WORKER: u64 = 77;
 pub const LBL_X86_VSPACE_SYNCHRONIZE_PROCESSORS: u64 = 78;
+pub const LBL_X86_TCB_SET_TASK_PRIORITY_BYTE: u64 = 79;
 pub mod vspace_binding;
 pub mod passive_worker_unbind;
 pub mod legacy_context;

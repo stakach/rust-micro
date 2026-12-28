@@ -201,6 +201,9 @@ pub struct Tcb {
     pub time_slice: u32,
     /// User-mode IPC-buffer virtual address.
     pub ipc_buffer: Word,
+    /// Where CR8 accesses of this thread go: an address in its VSpace, or 0 to fault on them.
+    #[cfg(target_arch = "x86_64")]
+    pub task_priority: Word,
     /// Intrusive scheduler-list links. `None` for a thread that
     /// isn't currently enqueued.
     pub sched_next: Option<TcbId>,
@@ -390,6 +393,8 @@ impl Default for Tcb {
             domain: 0,
             time_slice: 0,
             ipc_buffer: 0,
+            #[cfg(target_arch = "x86_64")]
+            task_priority: 0,
             sched_next: None,
             sched_prev: None,
             ep_next: None,
@@ -537,6 +542,11 @@ impl Tcb {
                         { 0 }
                     }
                 };
+                // The address names nothing in another VSpace.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.task_priority = 0;
+                }
             }
             TcbSlot::IpcBuffer => {
                 self.ipc_buffer = 0;
