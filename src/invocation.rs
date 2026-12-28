@@ -6585,6 +6585,7 @@ pub mod spec {
     include!("invocation/supervised_fault_chain_specs.rs");
     include!("invocation/vspace_binding_specs.rs");
     include!("invocation/yield_to_specs.rs");
+    include!("invocation/priority_requeue_specs.rs");
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn observe_untyped_release(parent_id: crate::cte::MdbId) {
@@ -6644,6 +6645,7 @@ pub mod spec {
         supervised_fault_chain_specs::run();
         vspace_binding_specs::run();
         yield_to_specs::run();
+        priority_requeue_specs::run();
         tcb_read_debug_state_reports_scheduler_and_reply_binding();
         reply_delete_clears_receiver_call_state();
         reply_alias_move_and_delete_preserve_unrelated_call();
