@@ -145,7 +145,7 @@ pub(crate) const ROOTSERVER_AUX_PAGES: u64 = 3;
 ///   index 3 (radix 12 = 4096 slots). Matches the AY-demo convention
 ///   (CNodes 1, 2 went to sender/receiver); cnode_ptr(3) backs
 ///   `Cap::CNode` slot 2 in the rootserver's own CNode.
-/// * extern-rootserver (the NT executive): descriptor zero names a radix-19 CNode whose exact
+/// * extern-rootserver (the NT executive): descriptor zero names a radix-20 CNode whose exact
 ///   physical storage is reserved from boot RAM. It carries no fixed CTE array in the kernel ELF.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_IDX: usize = 3;
@@ -159,8 +159,10 @@ pub const ROOTSERVER_CNODE_IDX: usize = crate::kernel::DYNAMIC_CNODE_BASE;
 /// from — they MUST all agree or cptr resolution corrupts.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_RADIX: u8 = crate::kernel::CNODE_RADIX;
+/// The widest a parent link can name. The NT executive keeps a capability for every page of its
+/// processes and drivers: a desktop with 37 drivers used 519000 of the 524288 slots of radix 19.
 #[cfg(feature = "extern-rootserver")]
-pub const ROOTSERVER_CNODE_RADIX: u8 = 19;
+pub const ROOTSERVER_CNODE_RADIX: u8 = crate::cte::MdbId::SLOT_BITS as u8;
 #[cfg(feature = "extern-rootserver")]
 pub const ROOTSERVER_CNODE_SIZE_BITS: u32 =
     ROOTSERVER_CNODE_RADIX as u32 + crate::object_type::CTE_SIZE_BITS;
