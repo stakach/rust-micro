@@ -197,6 +197,78 @@ mod legacy_context_specs {
         arch::log("  LegacyContext edit survives one-word fault reply and exact SC return\n");
     }
 
+    /// A caller whose registers are replaced while it waits runs on from them: the reply to its
+    /// own call, or to its fault, only wakes it.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn reply_only_resumes_a_replaced_caller() {
+        use crate::tcb::ThreadStateType;
+        use legacy_context_protocol::*;
+
+        let invoker = setup_invoker(0);
+        bind_ipc(invoker, FrameRights::ReadWrite);
+        let call_wait = |cap| {
+            decode_invocation(cap, &read_request(), invoker).unwrap();
+            let buffer = core::ptr::addr_of!(IPC.0).cast::<u64>();
+            CallWait::decode(core::ptr::read_volatile(buffer.add(1 + CALL_WAIT_OFFSET)))
+        };
+        for fault in [0u8, 2, 3] {
+            let target = KERNEL.get().scheduler.admit(crate::tcb::Tcb::default());
+            let cap = Cap::Thread { tcb: PPtr::new(target.0 as u64).unwrap() };
+            let mut words = [0u64; WRITE_WORDS];
+            words[0] = REGISTER_MASK | REPLY_RESUMES_ONLY_MASK;
+            for index in 0..18 {
+                words[1 + index] = 0x7100 + index as u64;
+            }
+            words[1] = 0x700000;
+            words[2] = 0x900008;
+            words[3] = 0x246;
+            // Nothing to detach from: the write is an ordinary one.
+            KERNEL.get().scheduler.slab.get_mut(target).state = ThreadStateType::Inactive;
+            assert_eq!(call_wait(cap), None);
+            decode_invocation(cap, &write_request(&words), invoker).unwrap();
+            assert!(!KERNEL.get().scheduler.slab.get(target).reply_resumes_only);
+
+            {
+                let t = KERNEL.get().scheduler.slab.get_mut(target);
+                t.state = ThreadStateType::BlockedOnReply;
+                t.pending_fault = fault;
+            }
+            assert_eq!(call_wait(cap), Some(CallWait { fault, resumes_only: false }));
+            decode_invocation(cap, &write_request(&words), invoker).unwrap();
+            assert_eq!(call_wait(cap), Some(CallWait { fault, resumes_only: true }));
+
+            let s = KERNEL.get();
+            {
+                let me = s.scheduler.slab.get_mut(invoker);
+                me.ipc_label = 0;
+                me.ipc_length = 4;
+                me.msg_regs[..4].copy_from_slice(&[1, 2, 3, 4]);
+            }
+            if fault == 0 {
+                crate::endpoint::deliver_message(&mut s.scheduler, invoker, target, 0);
+            } else {
+                assert!(crate::fault::apply_fault_reply(s, target, 0, 4, &[1, 2, 3, 4]));
+            }
+            let t = s.scheduler.slab.get(target);
+            assert!(!t.reply_resumes_only);
+            assert_eq!(crate::fault::resume_ip(t), 0x700000);
+            assert_eq!(t.user_context.rsp, 0x900008);
+            for (index, value) in [
+                (3, t.user_context.rax), (4, t.user_context.rbx), (7, t.user_context.rsi),
+                (8, t.user_context.rdi), (10, t.user_context.r8), (11, t.user_context.r9),
+                (12, t.user_context.r10), (17, t.user_context.r15),
+            ] {
+                assert_eq!(value, words[1 + index]);
+            }
+            // The next reply is an ordinary one again.
+            crate::endpoint::deliver_message(&mut s.scheduler, invoker, target, 0);
+            assert_eq!(s.scheduler.slab.get(target).user_context.r10, 1);
+            teardown_thread_in(s, target);
+        }
+        teardown_invoker(invoker);
+        arch::log("  LegacyContext reply only resumes a caller with replaced registers\n");
+    }
+
     pub(super) fn run() {
         unsafe {
             let invoker = setup_invoker(0);
@@ -564,6 +636,8 @@ mod legacy_context_specs {
             teardown_thread_in(KERNEL.get(), target);
             teardown_invoker(invoker);
         }
+        #[cfg(target_arch = "x86_64")]
+        unsafe { reply_only_resumes_a_replaced_caller(); }
         #[cfg(target_arch = "x86_64")]
         unsafe { terminal_fault_reply_preserves_context_edit(); }
         arch::log("  LegacyContext validates complete selected state before atomic installation\n");

@@ -1060,6 +1060,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             // it, a thread preempted then making a syscall would resume
             // via iretq to the wrong RIP — boot rootserver → RIP=0).
             tcb.use_iretq_resume = false;
+            tcb.reply_resumes_only = false;
             if from_user != 0 && !tcb.execution_held() && !tcb.state.is_runnable() {
                 // The CPU reached the kernel from this thread's user context, so
                 // stale blocked bookkeeping must be reconciled before syscall

@@ -361,6 +361,10 @@ pub struct Tcb {
     /// `WriteRegisters(resume=true)` (upstream `restart()` cancels
     /// the fault).
     pub pending_fault: u8,
+    /// The reply to the call or fault this thread waits in only resumes it: its registers were
+    /// replaced meanwhile (`TCBWriteLegacyContext`). The reply consumes it; a new system call or
+    /// fault clears it, for a wait that ended in another way.
+    pub reply_resumes_only: bool,
     /// Hosted-syscall mode (opt-in, per-thread). When `true`, raw
     /// Windows `syscall` instructions are delivered as
     /// `seL4_Fault_UnknownSyscall` to the thread's fault handler
@@ -439,6 +443,7 @@ impl Default for Tcb {
             #[cfg(target_arch = "aarch64")]
             deferred_debug: None,
             pending_fault: 0,
+            reply_resumes_only: false,
             hosted_syscalls: false,
             #[cfg(target_arch = "x86_64")]
             fpu_state: FxArea::FINIT,
