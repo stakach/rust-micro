@@ -2,7 +2,8 @@ use super::*;
 
 #[cfg(target_arch = "x86_64")]
 use super::legacy_context_protocol::{
-    DEBUG_MASK, DEBUG_OFFSET, FX_MASK, READ_WORDS, REGISTER_WORDS, WRITE_WORDS,
+    CallWait, CALL_WAIT_OFFSET, DEBUG_MASK, DEBUG_OFFSET, FX_MASK, READ_WORDS, REGISTER_WORDS,
+    REPLY_RESUMES_ONLY_MASK, WRITE_WORDS,
 };
 
 /// Shared upstream register installer. The compact legacy three-register ABI is separate.
@@ -106,6 +107,15 @@ fn registers(t: &crate::tcb::Tcb) -> [u64; REGISTER_WORDS] {
         0,
         0,
     ]
+}
+
+/// The call or fault this thread waits in, from the moment it is queued until its reply.
+#[cfg(target_arch = "x86_64")]
+fn call_wait(t: &crate::tcb::Tcb) -> Option<CallWait> {
+    use crate::tcb::ThreadStateType::{BlockedOnReply, BlockedOnSend};
+    let waiting =
+        t.state == BlockedOnReply || (t.state == BlockedOnSend && t.blocked_is_call);
+    waiting.then_some(CallWait { fault: t.pending_fault, resumes_only: t.reply_resumes_only })
 }
 
 pub(super) fn invoke(
@@ -220,6 +230,9 @@ pub(super) fn invoke(
             if let Some(context) = &debug_context {
                 debug::install_raw_context(&mut t.debug, context);
             }
+            if selection & REPLY_RESUMES_ONLY_MASK != 0 && call_wait(t).is_some() {
+                t.reply_resumes_only = true;
+            }
             if selection & super::legacy_context_protocol::RESTART_MASK != 0 {
                 crate::endpoint::cancel_ipc_anywhere(&mut s.scheduler, id);
                 cancel_reply_wait_for_caller(s, id);
@@ -238,7 +251,8 @@ pub(super) fn invoke(
             {
                 *word = u64::from_le_bytes(bytes.try_into().unwrap());
             }
-            words[DEBUG_OFFSET..READ_WORDS].copy_from_slice(&t.debug.dr);
+            words[DEBUG_OFFSET..CALL_WAIT_OFFSET].copy_from_slice(&t.debug.dr);
+            words[CALL_WAIT_OFFSET] = CallWait::encode(call_wait(t));
             write_invocation_words(s.scheduler.slab.get_mut(invoker), ipc, &words[..READ_WORDS]);
         }
         Ok(())

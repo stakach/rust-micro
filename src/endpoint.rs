@@ -737,6 +737,10 @@ pub(crate) fn deliver_message(sched: &mut Scheduler, sender: TcbId, receiver: Tc
         (s.ipc_label, s.ipc_length, s.msg_regs, s.ipc_buffer_send_paddr(), s.pending_fault != 0)
     };
     let r = sched.slab.get_mut(receiver);
+    if core::mem::take(&mut r.reply_resumes_only) {
+        r.composite_reply_handoff = None;
+        return;
+    }
     let recv_buf_paddr = r.ipc_buffer_receive_paddr();
     // Fault payloads are kernel-staged, whereas ordinary words beyond the registers require
     // sender frame authority. The receiver must independently authorize every buffer write.

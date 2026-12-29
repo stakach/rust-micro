@@ -1,0 +1,2 @@
+cargo:rerun-if-changed=../../codegen/syscall.xml
+cargo:rerun-if-changed=../../build_support/xml.rs

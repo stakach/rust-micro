@@ -261,6 +261,7 @@ pub(crate) fn deliver_fault_in(s: &mut KernelState, faulter: TcbId, fault: Fault
             // restart-vs-Inactive) instead of doing a normal IPC
             // message fan-out into the faulter's registers.
             f.pending_fault = fault.type_word() as u8;
+            f.reply_resumes_only = false;
             n
         };
         let _ = regs_n;
@@ -469,6 +470,7 @@ pub unsafe fn apply_fault_reply(
     let fault_type = s.scheduler.slab.get(caller).pending_fault;
     let t = s.scheduler.slab.get_mut(caller);
     t.pending_fault = 0;
+    let length = if core::mem::take(&mut t.reply_resumes_only) { 0 } else { length };
     match fault_type {
         2 => {
             // UnknownSyscall — slots: 0 RAX, 1 RBX, 2 RCX, 3 RDX,
