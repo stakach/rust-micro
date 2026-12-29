@@ -162,7 +162,9 @@ pub const ROOTSERVER_CNODE_RADIX: u8 = crate::kernel::CNODE_RADIX;
 /// The widest a parent link can name. The NT executive keeps a capability for every page of its
 /// processes and drivers: a desktop with 37 drivers used 519000 of the 524288 slots of radix 19.
 #[cfg(feature = "extern-rootserver")]
-pub const ROOTSERVER_CNODE_RADIX: u8 = crate::cte::MdbId::SLOT_BITS as u8;
+pub const ROOTSERVER_CNODE_RADIX: u8 = 20;
+#[cfg(feature = "extern-rootserver")]
+const _: () = assert!(ROOTSERVER_CNODE_RADIX as u32 <= crate::cte::MdbId::SLOT_BITS);
 #[cfg(feature = "extern-rootserver")]
 pub const ROOTSERVER_CNODE_SIZE_BITS: u32 =
     ROOTSERVER_CNODE_RADIX as u32 + crate::object_type::CTE_SIZE_BITS;
