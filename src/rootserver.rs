@@ -419,6 +419,22 @@ unsafe fn pci_config_write32(bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     port_out32(PCI_CONFIG_DATA, value);
 }
 
+/// The base and size of a memory BAR, from its address and what it reads after all ones were written.
+#[cfg(any(feature = "extern-rootserver", feature = "spec"))]
+fn memory_bar_range(is_64: bool, address: (u32, u32), mask: (u32, u32)) -> Option<(u64, u64)> {
+    let join = |(low, high): (u32, u32)| {
+        (if is_64 { (high as u64) << 32 } else { 0 }) | (low & 0xFFFF_FFF0) as u64
+    };
+    let (base, writable) = (join(address), join(mask));
+    if base == 0 || base & 0xFFF != 0 || writable == 0 {
+        return None;
+    }
+    // The lowest writable address bit; every one above it has to be writable too.
+    let size = writable & writable.wrapping_neg();
+    let top = if is_64 { 0 } else { 1u64 << 32 };
+    (writable.wrapping_add(size) == top).then_some((base, size))
+}
+
 #[cfg(feature = "extern-rootserver")]
 unsafe fn pci_memory_bar(bus: u8, dev: u8, func: u8, bar_index: u8) -> Option<(u64, u64, bool)> {
     let reg = 0x10u8 + bar_index * 4;
@@ -454,31 +470,11 @@ unsafe fn pci_memory_bar(bus: u8, dev: u8, func: u8, bar_index: u8) -> Option<(u
     }
     pci_config_write32(bus, dev, func, 0x04, command);
 
-    let base = if is_64 {
-        ((original_high as u64) << 32) | ((original_low & 0xFFFF_FFF0) as u64)
-    } else {
-        (original_low & 0xFFFF_FFF0) as u64
-    };
-    if base == 0 || (base & 0xFFF) != 0 {
-        return None;
-    }
-
-    let size = if is_64 {
-        let mask = ((mask_high as u64) << 32) | ((mask_low & 0xFFFF_FFF0) as u64);
-        if mask == 0 || mask == u64::MAX {
-            return None;
-        }
-        (!mask).wrapping_add(1)
-    } else {
-        let mask = mask_low & 0xFFFF_FFF0;
-        if mask == 0 || mask == 0xFFFF_FFF0 {
-            return None;
-        }
-        (!mask).wrapping_add(1) as u64
-    };
-    if size < 0x1000 || size & (size - 1) != 0 {
-        return None;
-    }
+    let (base, size) = memory_bar_range(
+        is_64,
+        (original_low, original_high),
+        (mask_low, mask_high),
+    )?;
     Some((base, size, is_64))
 }
 
@@ -1866,6 +1862,7 @@ pub mod spec {
     pub fn test_rootserver() {
         arch::log("Running rootserver loader tests...\n");
         device_untyped_range_selection();
+        memory_bar_ranges();
         loads_and_maps_segments();
         arch::log("Rootserver loader tests completed\n");
     }
@@ -1895,6 +1892,22 @@ pub mod spec {
             0x7ffe_a000
         ));
         arch::log("  ✓ device-untyped range authority is unique and bounded\n");
+    }
+
+    fn memory_bar_ranges() {
+        let bar = |address, mask| memory_bar_range(false, (address, 0), (mask, 0));
+        assert_eq!(bar(0x8108_0000, 0xFFFE_0000), Some((0x8108_0000, 0x2_0000)));
+        // The registers of a small BAR still take a page of the address space.
+        assert_eq!(bar(0x810A_4000, 0xFFFF_FFE0), Some((0x810A_4000, 0x20)));
+        assert_eq!(bar(0x810A_4020, 0xFFFF_FFE0), None, "its page belongs to another BAR");
+        assert_eq!(bar(0x810A_4000, 0), None);
+        assert_eq!(bar(0, 0xFFFF_F000), None);
+        assert_eq!(
+            memory_bar_range(true, (0xC, 0x10), (0xC, 0xFFFF_FFFE)),
+            Some((0x10_0000_0000, 0x2_0000_0000)),
+        );
+        assert_eq!(memory_bar_range(true, (0xC, 0x10), (0xC, 0)), None);
+        arch::log("  ✓ memory BARs of every size have a range\n");
     }
 
     /// Parse + load the embedded rootserver into a fresh VSpace and
