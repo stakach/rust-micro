@@ -107,6 +107,7 @@ macro_rules! cpu_exception_entry {
         #[no_mangle]
         pub unsafe extern "C" fn $name() {
             core::arch::naked_asm!(
+                "cld", // the kernel's copies run forwards, whatever the interrupted code chose
                 "test byte ptr [rsp + {cs}], 3",
                 "jz 2f",
                 // -------- user mode: full save into the per-CPU UserContext --------
@@ -275,6 +276,7 @@ extern "C" fn handle_cpu_exception(error_code: u64, vector: u64, saved_rip: u64,
 #[no_mangle]
 pub unsafe extern "C" fn device_not_available_entry() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         // Switch to kernel GS_BASE so gs:[16+...] addresses the
         // per-CPU UserContext save slot.
         "swapgs",
@@ -615,6 +617,7 @@ unsafe fn resume_current_user_via_iretq(current: crate::tcb::TcbId) -> ! {
 #[no_mangle]
 pub unsafe extern "C" fn general_protection_fault_handler() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         "test byte ptr [rsp + 16], 3",
         "jz 2f",
         // -------- user-mode #GP: full save --------
@@ -861,6 +864,7 @@ extern "C" fn handle_general_protection_fault_typed(
 #[no_mangle]
 pub unsafe extern "C" fn page_fault_entry() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         // Stack on entry from a #PF (vector 14):
         //   [rsp+0]  = error_code   (CPU pushed)
         //   [rsp+8]  = saved RIP
@@ -1064,6 +1068,7 @@ include!("exceptions/deferred_debug.rs");
 macro_rules! debug_entry_asm {
     ($handler:path) => {
         core::arch::naked_asm!(
+            "cld", // the kernel's copies run forwards, whatever the interrupted code chose
             // Stack (no error code):
             //   [rsp+0]=RIP [rsp+8]=CS [rsp+16]=RFLAGS [rsp+24]=RSP
             "test byte ptr [rsp + 8], 3",
@@ -1247,9 +1252,21 @@ pub mod spec {
     pub fn test_exceptions() {
         crate::arch::log("Running exception tests...\n");
         debug_service_gp_is_recognized_and_skips_trap_bundle();
+        every_entry_clears_the_direction_flag_first();
         crate::arch::x86_64::debug::spec::run();
         test_deferred_debug();
         crate::arch::log("Exception tests completed\n");
+    }
+
+    /// The interrupted program chose the flag, and the kernel's copies run backwards with it set.
+    fn every_entry_clears_the_direction_flag_first() {
+        const CLD: u8 = 0xfc;
+        for vector in 0..256 {
+            let handler = unsafe { IDT[vector] }.handler();
+            let first = unsafe { core::ptr::read(handler as *const u8) };
+            assert_eq!(first, CLD, "vector {vector}");
+        }
+        crate::arch::log("  ✓ every interrupt and exception entry clears DF\n");
     }
 
     fn debug_service_gp_is_recognized_and_skips_trap_bundle() {

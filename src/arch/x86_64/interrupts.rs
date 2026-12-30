@@ -29,6 +29,14 @@ pub static mut IDT: [IdtEntry; 256] = [IdtEntry {
 }; 256];
 
 impl IdtEntry {
+    /// The address of the entry stub.
+    #[cfg(feature = "spec")]
+    pub fn handler(&self) -> u64 {
+        u64::from(self.offset_low)
+            | u64::from(self.offset_mid) << 16
+            | u64::from(self.offset_high) << 32
+    }
+
     pub fn new(handler: u64, selector: u16, ist: u8, type_attr: u8) -> Self {
         Self {
             offset_low: (handler & 0xFFFF) as u16,
@@ -74,6 +82,7 @@ pub fn load_idt() {
 #[unsafe(naked)]
 unsafe extern "C" fn default_interrupt_handler() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         "push rax",
         "push rbx",
         "push rcx",
@@ -161,6 +170,7 @@ macro_rules! irq_entry {
         #[no_mangle]
         pub unsafe extern "C" fn $name() {
             core::arch::naked_asm!(
+                "cld", // the kernel's copies run forwards, whatever the interrupted code chose
                 "push rax",
                 "push rbx",
                 "push rcx",

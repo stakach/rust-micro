@@ -94,6 +94,7 @@ pub fn version() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn ipi_irq_entry() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         "push rax", "push rbx", "push rcx", "push rdx",
         "push rsi", "push rdi", "push rbp",
         "push r8",  "push r9",  "push r10", "push r11",
@@ -488,6 +489,7 @@ fn drain_in_service() {
 #[no_mangle]
 pub unsafe extern "C" fn lapic_timer_irq_entry() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         "push rax", "push rbx", "push rcx", "push rdx",
         "push rsi", "push rdi", "push rbp",
         "push r8",  "push r9",  "push r10", "push r11",
