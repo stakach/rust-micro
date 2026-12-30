@@ -88,6 +88,7 @@ pub const LBL_X86_VSPACE_QUERY_PAGE: u64 = 75;
 pub const LBL_SCHED_CONTEXT_UNBIND_PASSIVE_WORKER: u64 = 77;
 pub const LBL_X86_VSPACE_SYNCHRONIZE_PROCESSORS: u64 = 78;
 pub const LBL_X86_TCB_SET_TASK_PRIORITY_BYTE: u64 = 79;
+pub const LBL_SCHED_CONTROL_READ_PROCESSOR_TIME: u64 = 80;
 pub mod vspace_binding;
 pub mod passive_worker_unbind;
 pub mod legacy_context;
@@ -459,6 +460,21 @@ pub fn sched_context_read_runtime(sc_cptr: u64) -> Result<SchedContextRuntime, u
     } else {
         Err(error)
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ProcessorTime {
+    pub idle_us: u64,
+    pub total_us: u64,
+}
+
+/// How the processor of a SchedControl capability spent its time since it started.
+#[inline(always)]
+pub fn sched_control_read_processor_time(sched_control: u64) -> Result<ProcessorTime, u64> {
+    let (error, idle_us, total_us) = unsafe {
+        syscall5_call_mr2(sched_control, LBL_SCHED_CONTROL_READ_PROCESSOR_TIME << 12, 0, 0, 0)
+    };
+    if error == 0 { Ok(ProcessorTime { idle_us, total_us }) } else { Err(error) }
 }
 
 /// `IRQControl::IssueIRQHandler(irq, dest_slot)`.

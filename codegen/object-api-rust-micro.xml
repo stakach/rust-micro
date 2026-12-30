@@ -90,3 +90,11 @@
         <param dir="in" name="address" type="seL4_Word" description="Address of the byte in the target's VSpace, or 0."/>
     </method>
 </interface>
+<interface name="seL4_SchedControl_ProcessorTime" manual_name="SchedControl Processor Time">
+    <method id="SchedControlReadProcessorTime" name="ReadProcessorTime" manual_name="Read Processor Time" manual_label="schedcontrol_readprocessortime">
+        <brief>Read how the processor of this capability spent its time.</brief>
+        <description>Zero-word request. Both counters are monotonic from the start of the processor and have the resolution of the kernel tick: a tick counts as idle when no thread was current.</description>
+        <param dir="out" name="idle" type="seL4_Time" description="Time without a thread to run."/>
+        <param dir="out" name="total" type="seL4_Time" description="All time."/>
+    </method>
+</interface>
