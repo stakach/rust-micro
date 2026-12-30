@@ -504,6 +504,7 @@ pub(crate) unsafe fn dispatch_next_or_idle(idle_tag: &str) -> ! {
                 // pages and ran wild). When NOT coming from idle, only reload
                 // on an actual vspace change — flushing every dispatch makes
                 // the yield-stress test crawl (MULTICORE0004).
+                super::lapic::resume_tick();
                 let was_idle = crate::smp::take_went_idle();
                 let cur_cr3: u64;
                 core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,

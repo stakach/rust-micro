@@ -1615,6 +1615,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
                     // Reload CR3 if we went idle since the last dispatch
                     // (missed shootdowns — MULTICORE0003) OR the vspace
                     // changed. CPU availability is a runtime boot property.
+                    super::lapic::resume_tick();
                     let was_idle = crate::smp::take_went_idle();
                     {
                         let cur_cr3: u64;

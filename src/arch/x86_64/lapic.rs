@@ -344,11 +344,15 @@ static mut TSC_PER_MS: u64 = 0;
 /// Updated under the BKL by whichever CPU takes a LAPIC tick first.
 static mut LAST_WALL_TSC: u64 = 0;
 
-/// Per-CPU TSC value up to which that CPU's running thread has already
-/// been charged. Budget accounting is per core; sharing this baseline
-/// across LAPIC timers lets one CPU's interrupt erase another CPU's
-/// elapsed runtime.
-static mut LAST_CHARGED_TSC_PER_CPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
+/// Up to when each CPU's time has been charged. Budget accounting is per
+/// core; sharing this baseline across LAPIC timers lets one CPU's
+/// interrupt erase another CPU's elapsed runtime.
+static mut TICK_CLOCKS: [super::tick_clock::TickClock; crate::smp::MAX_CPUS] =
+    [const { super::tick_clock::TickClock::new() }; crate::smp::MAX_CPUS];
+
+/// The CPU that starts the ticks. It keeps the wall clock and the domain
+/// schedule, so its tick never pauses.
+const BOOT_CPU: usize = 0;
 
 #[inline(always)]
 fn rdtsc() -> u64 {
@@ -410,8 +414,9 @@ pub fn calibrated_tsc_frequency_hz() -> Option<u64> {
 }
 
 /// Install the LAPIC-tick IDT entry and start the periodic timer on
-/// the calling CPU at the calibrated ~1000 Hz rate. Requires
-/// `calibrate_timer_with_pit` to have run first.
+/// the boot CPU at the calibrated ~1000 Hz rate. The other CPUs are idle
+/// and start theirs with `resume_tick` when they dispatch a thread.
+/// Requires `calibrate_timer_with_pit` to have run first.
 pub fn enable_periodic_kernel_timer() {
     use super::interrupts::{IdtEntry, IDT};
     // Defensive: EOI any interrupt stuck in-service on this LAPIC.
@@ -421,14 +426,40 @@ pub fn enable_periodic_kernel_timer() {
     unsafe {
         IDT[LAPIC_TIMER_VECTOR as usize] =
             IdtEntry::new(lapic_timer_irq_entry as u64, 0x08, 0, 0x8E);
-        let cpu = (crate::arch::get_cpu_id() as usize).min(crate::smp::MAX_CPUS - 1);
-        LAST_CHARGED_TSC_PER_CPU[cpu] = rdtsc();
-        timer_periodic(
-            LAPIC_TIMER_VECTOR,
-            LAPIC_TIMER_DIVIDE_LOG2,
-            LAPIC_TIMER_INITIAL_COUNT,
-        );
+        assert_eq!(crate::arch::get_cpu_id() as usize, BOOT_CPU);
+        let now = rdtsc();
+        for (cpu, clock) in (&mut *(&raw mut TICK_CLOCKS)).iter_mut().enumerate() {
+            clock.start(now, cpu != BOOT_CPU);
+        }
+        start_periodic_tick();
     }
+}
+
+unsafe fn start_periodic_tick() {
+    timer_periodic(
+        LAPIC_TIMER_VECTOR,
+        LAPIC_TIMER_DIVIDE_LOG2,
+        LAPIC_TIMER_INITIAL_COUNT,
+    );
+}
+
+/// Before the calling CPU leaves an idle loop for a thread: charge its
+/// idle time and start its tick again if that was paused. Caller holds
+/// the BKL.
+pub fn resume_tick() {
+    unsafe {
+        let cpu = crate::arch::get_cpu_id() as usize;
+        if let Some(idle_ms) = TICK_CLOCKS[cpu].resume(rdtsc(), TSC_PER_MS) {
+            crate::sched_context::charge_cpu(idle_ms, true);
+            start_periodic_tick();
+        }
+    }
+}
+
+/// The idle milliseconds of `cpu` that its paused tick has not charged.
+/// Caller holds the BKL.
+pub fn uncharged_idle_ms(cpu: usize) -> u64 {
+    unsafe { TICK_CLOCKS[cpu].uncharged_idle(rdtsc(), TSC_PER_MS) }
 }
 
 /// In-Service Register: 8 × 32-bit registers at 0x100..0x180, one
@@ -503,18 +534,17 @@ extern "C" fn lapic_timer_irq_dispatch(ctx: &mut super::interrupts::IretqContext
     // advancing while this ISR executes under TCG, so consecutive
     // fires arrive several ms apart even though the LVT is armed
     // for 1 ms. Wall time is global; budget charge is per CPU.
+    let cpu = crate::arch::get_cpu_id() as usize;
     let (wall_ms, charge_ms) = unsafe {
         let now_tsc = rdtsc();
         let per_ms = TSC_PER_MS.max(1);
-        let wall = now_tsc.wrapping_sub(LAST_WALL_TSC) / per_ms;
-        let cpu = (crate::arch::get_cpu_id() as usize).min(crate::smp::MAX_CPUS - 1);
-        let charge = now_tsc.wrapping_sub(LAST_CHARGED_TSC_PER_CPU[cpu]) / per_ms;
-        // Clamp pathological jumps (TCG pause, debugger) so a
-        // single fire can't charge minutes of budget.
+        // Another CPU may have advanced it from a slightly later counter.
+        let wall = now_tsc.saturating_sub(LAST_WALL_TSC) / per_ms;
+        let charge = TICK_CLOCKS[cpu].tick(now_tsc, per_ms);
+        // Clamp pathological jumps (TCG pause, debugger), as the
+        // charge does.
         let wall = wall.min(1000);
-        let charge = charge.min(1000);
         LAST_WALL_TSC = LAST_WALL_TSC.wrapping_add(wall * per_ms);
-        LAST_CHARGED_TSC_PER_CPU[cpu] = LAST_CHARGED_TSC_PER_CPU[cpu].wrapping_add(charge * per_ms);
         (wall, charge)
     };
 
@@ -539,7 +569,20 @@ extern "C" fn lapic_timer_irq_dispatch(ctx: &mut super::interrupts::IretqContext
         }
     }
     if wall_ms > 0 || charge_ms > 0 {
-        crate::sched_context::mcs_tick(charge_ms);
+        if cpu == BOOT_CPU {
+            crate::sched_context::mcs_tick(charge_ms);
+        } else {
+            // The domain schedule is one for all CPUs.
+            crate::sched_context::mcs_cpu_tick(charge_ms);
+        }
+    }
+
+    if cpu != BOOT_CPU
+        && !from_user
+        && unsafe { crate::kernel::KERNEL.get().scheduler.current().is_none() }
+    {
+        timer_stop();
+        unsafe { TICK_CLOCKS[cpu].pause() };
     }
 
     eoi();
@@ -582,6 +625,7 @@ pub mod spec {
         timer_divide_table_covers_common_values();
         live_lapic_id_and_version_after_paging();
         live_apic_timer_decrements();
+        super::super::tick_clock::spec::test_tick_clock();
         arch::log("LAPIC tests completed\n");
     }
 

@@ -234,10 +234,18 @@ struct CpuTicks {
 /// The ticks `cpu` was charged with so far: those without a thread to run, and all of them.
 pub fn cpu_ticks(cpu: usize) -> Option<(Ticks, Ticks)> {
     let ticks = CPU_TICKS.get(cpu)?;
-    Some((ticks.idle.load(Ordering::Relaxed), ticks.total.load(Ordering::Relaxed)))
+    // An idle CPU's tick can be paused until it has a thread again.
+    #[cfg(target_arch = "x86_64")]
+    let uncharged = crate::arch::x86_64::lapic::uncharged_idle_ms(cpu);
+    #[cfg(not(target_arch = "x86_64"))]
+    let uncharged = 0;
+    Some((
+        ticks.idle.load(Ordering::Relaxed) + uncharged,
+        ticks.total.load(Ordering::Relaxed) + uncharged,
+    ))
 }
 
-fn charge_cpu(delta_ticks: Ticks, idle: bool) {
+pub(crate) fn charge_cpu(delta_ticks: Ticks, idle: bool) {
     let ticks = &CPU_TICKS[crate::arch::get_cpu_id() as usize];
     ticks.total.fetch_add(delta_ticks, Ordering::Relaxed);
     if idle {
@@ -262,7 +270,6 @@ fn charge_cpu(delta_ticks: Ticks, idle: bool) {
 pub fn mcs_tick(delta_ticks: Ticks) {
     unsafe {
         let s = crate::kernel::KERNEL.get();
-        let now = current_time();
         charge_cpu(delta_ticks, s.scheduler.current().is_none());
 
         // Charge the current domain slice. When it expires, surrender
@@ -272,6 +279,20 @@ pub fn mcs_tick(delta_ticks: Ticks) {
         if s.scheduler.domain_tick(delta_ticks) {
             s.scheduler.set_current(None);
         }
+    }
+    tick_threads(delta_ticks);
+}
+
+/// The tick of a CPU that does not keep the domain schedule.
+pub fn mcs_cpu_tick(delta_ticks: Ticks) {
+    charge_cpu(delta_ticks, unsafe { crate::kernel::KERNEL.get().scheduler.current().is_none() });
+    tick_threads(delta_ticks);
+}
+
+fn tick_threads(delta_ticks: Ticks) {
+    unsafe {
+        let s = crate::kernel::KERNEL.get();
+        let now = current_time();
 
         // Phase 32f — first, wake any TCB whose SC's head refill
         // has matured. The scan is O(MAX_SCHED_CONTEXTS) per

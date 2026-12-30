@@ -25,6 +25,7 @@ pub mod pit;
 pub mod syscall_entry;
 mod star_selectors;
 pub mod task_priority;
+pub mod tick_clock;
 pub mod usermode;
 pub mod vspace;
 
