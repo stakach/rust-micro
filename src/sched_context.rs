@@ -23,6 +23,7 @@
 
 use crate::tcb::TcbId;
 use crate::types::seL4_Word as Word;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Time in kernel ticks. seL4 calls this `ticks_t`. We pick u64
 /// because the kernel never wants to think about wraparound.
@@ -221,6 +222,29 @@ pub fn refill_ready(sc: &SchedContext, now: Ticks) -> bool {
     sc.head_ready_time().map(|t| t <= now).unwrap_or(false)
 }
 
+/// How the ticks of each CPU were spent. Written under the kernel lock.
+static CPU_TICKS: [CpuTicks; crate::smp::MAX_CPUS] =
+    [const { CpuTicks { idle: AtomicU64::new(0), total: AtomicU64::new(0) } }; crate::smp::MAX_CPUS];
+
+struct CpuTicks {
+    idle: AtomicU64,
+    total: AtomicU64,
+}
+
+/// The ticks `cpu` was charged with so far: those without a thread to run, and all of them.
+pub fn cpu_ticks(cpu: usize) -> Option<(Ticks, Ticks)> {
+    let ticks = CPU_TICKS.get(cpu)?;
+    Some((ticks.idle.load(Ordering::Relaxed), ticks.total.load(Ordering::Relaxed)))
+}
+
+fn charge_cpu(delta_ticks: Ticks, idle: bool) {
+    let ticks = &CPU_TICKS[crate::arch::get_cpu_id() as usize];
+    ticks.total.fetch_add(delta_ticks, Ordering::Relaxed);
+    if idle {
+        ticks.idle.fetch_add(delta_ticks, Ordering::Relaxed);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 32e — kernel-side per-tick MCS handler.
 //
@@ -239,6 +263,7 @@ pub fn mcs_tick(delta_ticks: Ticks) {
     unsafe {
         let s = crate::kernel::KERNEL.get();
         let now = current_time();
+        charge_cpu(delta_ticks, s.scheduler.current().is_none());
 
         // Charge the current domain slice. When it expires, surrender
         // the CPU so the dispatcher (choose_thread) advances to the
@@ -673,9 +698,18 @@ pub mod spec {
             // Running the owner on its bound SC charges the independent
             // bound counter while preserving the earlier donated sample.
             s.scheduler.set_current(Some(caller_id));
+            let cpu = crate::arch::get_cpu_id() as usize;
+            let (idle, total) = crate::sched_context::cpu_ticks(cpu).unwrap();
             crate::sched_context::mcs_tick(1);
             assert_eq!(s.sched_contexts[sc_caller].bound_consumed, 1);
             assert_eq!(s.sched_contexts[sc_caller].donated_consumed, 1);
+            assert_eq!(crate::sched_context::cpu_ticks(cpu), Some((idle, total + 1)));
+
+            // A CPU without a thread is idle, and nobody's SC pays.
+            s.scheduler.set_current(None);
+            crate::sched_context::mcs_tick(3);
+            assert_eq!(s.sched_contexts[sc_caller].bound_consumed, 1);
+            assert_eq!(crate::sched_context::cpu_ticks(cpu), Some((idle + 3, total + 4)));
 
             // Cleanup.
             super::set_test_time(None);

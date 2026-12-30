@@ -3224,6 +3224,24 @@ fn decode_sched_control(
             }
             Ok(())
         }
+        // rust-micro extension: how this cap's CPU spent its time since it started. Both
+        // counters are monotonic and in seL4_Time microseconds on the wire.
+        InvocationLabel::SchedControlReadProcessorTime => {
+            const _: () = assert!(InvocationLabel::SchedControlReadProcessorTime as u64 == 80);
+            let Some((idle, total)) = crate::sched_context::cpu_ticks(sched_control_core as usize)
+            else {
+                return Err(KException::SyscallError(SyscallError::new(
+                    seL4_Error::seL4_RangeError,
+                )));
+            };
+            unsafe {
+                let inv = KERNEL.get().scheduler.slab.get_mut(invoker);
+                inv.msg_regs[0] = idle.saturating_mul(1000);
+                inv.msg_regs[1] = total.saturating_mul(1000);
+                inv.ipc_length = 2;
+            }
+            Ok(())
+        }
         _ => Err(KException::SyscallError(SyscallError::new(
             seL4_Error::seL4_IllegalOperation,
         ))),
@@ -6659,6 +6677,7 @@ pub mod spec {
         sched_context_bind_unbind();
         sched_context_consumed_and_runtime_reports();
         sched_control_configure_sets_period_budget();
+        sched_control_reads_processor_time();
         unsupported_label_returns_illegal();
         unsafe { drop((&mut *(&raw mut INVOKER_CAP_OWNERS)).take()); }
         arch::log("Invocation tests completed\n");
@@ -9557,6 +9576,27 @@ pub mod spec {
 
         teardown_invoker(invoker);
         arch::log("  ✓ SchedContext consumed reset + cumulative runtime split\n");
+    }
+
+    #[inline(never)]
+    fn sched_control_reads_processor_time() {
+        let invoker = setup_invoker(0);
+        let read = SyscallArgs {
+            a1: (InvocationLabel::SchedControlReadProcessorTime as u64) << 12,
+            ..Default::default()
+        };
+        let core = crate::arch::get_cpu_id();
+        let (idle, total) = crate::sched_context::cpu_ticks(core as usize).unwrap();
+        decode_invocation(Cap::SchedControl { core }, &read, invoker).expect("ReadProcessorTime");
+        unsafe {
+            let inv = KERNEL.get().scheduler.slab.get(invoker);
+            assert_eq!(inv.ipc_length, 2);
+            assert_eq!((inv.msg_regs[0], inv.msg_regs[1]), (idle * 1000, total * 1000));
+        }
+        let no_cpu = Cap::SchedControl { core: crate::smp::MAX_CPUS as u32 };
+        assert!(decode_invocation(no_cpu, &read, invoker).is_err());
+        teardown_invoker(invoker);
+        arch::log("  ✓ SchedControl reads its CPU's idle and total time\n");
     }
 
     /// Phase 32d — SchedControl::Configure programs an SC's
