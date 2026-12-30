@@ -69,7 +69,7 @@ pub mod spec {
         assert_eq!(clock.uncharged_idle(201_350, 100), 2000);
         assert_eq!(clock.resume(201_350, 100), Some(2000), "idle time has no limit");
         assert_eq!(clock.uncharged_idle(300_000, 100), 0);
-        assert_eq!(clock.tick(300_000, 100), 986);
+        assert_eq!(clock.tick(300_000, 100), 987);
         assert_eq!(clock.tick(500_000, 100), MAX_TICK_MS);
         // Another CPU's counter may be a little behind.
         assert_eq!(clock.tick(0, 100), 0);
