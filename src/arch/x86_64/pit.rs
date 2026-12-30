@@ -162,6 +162,7 @@ use super::interrupts::IretqContext;
 #[no_mangle]
 pub unsafe extern "C" fn pit_irq_entry() {
     core::arch::naked_asm!(
+        "cld", // the kernel's copies run forwards, whatever the interrupted code chose
         "push rax",
         "push rbx",
         "push rcx",
