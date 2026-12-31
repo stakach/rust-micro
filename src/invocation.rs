@@ -1803,7 +1803,9 @@ fn map_paging_struct(target: Cap, args: &SyscallArgs, invoker: TcbId, _level: u3
 
 fn unmap_paging_struct(target: Cap, args: &SyscallArgs, invoker: TcbId) -> KResult<()> {
     unsafe {
-        if !paging_cap_is_final(KERNEL.get(), &target) {
+        let s = KERNEL.get();
+        let id = invoked_cte(s, args, invoker)?;
+        if !paging_cap_is_final(s, id, &target) {
             return Err(KException::SyscallError(SyscallError::new(
                 seL4_Error::seL4_RevokeFirst,
             )));
@@ -1837,16 +1839,23 @@ fn same_paging_object(a: &Cap, b: &Cap) -> bool {
     }
 }
 
-/// seL4 keeps same-object caps adjacent in its MDB, making this query constant-time. rust-micro's
-/// compact parent-only MDB has no sibling link, so mapped paging structures use a bounded registry
-/// walk. This is intentionally limited to explicit unmap and mapped-cap finalization; ordinary cap
-/// deletion remains O(1).
-unsafe fn paging_cap_is_final(s: &crate::kernel::KernelState, cap: &Cap) -> bool {
+/// Whether the cap in `id` is the only one for its paging structure. seL4 keeps same-object caps
+/// adjacent in its MDB. The compact parent-only MDB here has no sibling link, but a slot knows
+/// whether its cap was ever copied. Hardly any paging cap is, and only for those every slot has to
+/// be looked at.
+unsafe fn paging_cap_is_final(
+    s: &crate::kernel::KernelState,
+    id: crate::cte::MdbId,
+    cap: &Cap,
+) -> bool {
     if !matches!(
         cap,
         Cap::PageTable { .. } | Cap::PageDirectory { .. } | Cap::Pdpt { .. }
     ) {
         return false;
+    }
+    if !s.cte(id).is_some_and(|slot| slot.is_derived()) {
+        return true;
     }
     let mut references = 0u32;
     let mut cursor = CteCursor::new();
@@ -1861,12 +1870,16 @@ unsafe fn paging_cap_is_final(s: &crate::kernel::KernelState, cap: &Cap) -> bool
     references == 1
 }
 
-unsafe fn finalise_cap_mapping(s: &crate::kernel::KernelState, cap: &Cap) {
+unsafe fn finalise_cap_mapping(
+    s: &crate::kernel::KernelState,
+    id: crate::cte::MdbId,
+    cap: &Cap,
+) {
     if matches!(
         cap,
         Cap::PageTable { .. } | Cap::PageDirectory { .. } | Cap::Pdpt { .. }
     ) {
-        if paging_structure_mapping(cap).is_some() && paging_cap_is_final(s, cap) {
+        if paging_structure_mapping(cap).is_some() && paging_cap_is_final(s, id, cap) {
             // `unmapPageTable`/`unmapPageDirectory`/`unmapPDPT` are best-effort in seL4. A parent
             // table or ASID may already be gone; final capability deletion still succeeds.
             detach_paging_structure(cap);
@@ -2260,6 +2273,22 @@ fn paging_cap_with_mapping(
     }
 }
 
+/// The slot of the invoked capability.
+unsafe fn invoked_cte(
+    s: &KernelState,
+    args: &SyscallArgs,
+    invoker: TcbId,
+) -> KResult<crate::cte::MdbId> {
+    let cspace_root = s.scheduler.slab.get(invoker).cspace_root();
+    match crate::cspace::resolve_address_bits(s, &cspace_root, args.a0, crate::cspace::WORD_BITS) {
+        Ok(res) if res.bits_remaining == 0 => Ok(crate::cte::MdbId::pack(
+            KernelState::cnode_index(res.slot_ptr) as u32,
+            res.slot_index as u32,
+        )),
+        _ => Err(KException::SyscallError(SyscallError::new(seL4_Error::seL4_InvalidCapability))),
+    }
+}
+
 fn update_invoked_paging_slot(
     args: &SyscallArgs,
     invoker: TcbId,
@@ -2270,21 +2299,8 @@ fn update_invoked_paging_slot(
     let target_paddr = paging_struct_state(cap).0;
     unsafe {
         let s = KERNEL.get();
-        let cspace_root = s.scheduler.slab.get(invoker).cspace_root();
-        let Ok(res) =
-            crate::cspace::resolve_address_bits(s, &cspace_root, args.a0, crate::cspace::WORD_BITS)
-        else {
-            return Err(KException::SyscallError(SyscallError::new(
-                seL4_Error::seL4_InvalidCapability,
-            )));
-        };
-        if res.bits_remaining != 0 {
-            return Err(KException::SyscallError(SyscallError::new(
-                seL4_Error::seL4_InvalidCapability,
-            )));
-        }
-        let cnode_idx = KernelState::cnode_index(res.slot_ptr);
-        let Some(slot) = s.cnode_slot_mut(cnode_idx, res.slot_index) else {
+        let id = invoked_cte(s, args, invoker)?;
+        let Some(slot) = s.cte_mut(id) else {
             return Err(KException::SyscallError(SyscallError::new(
                 seL4_Error::seL4_InvalidCapability,
             )));
@@ -4494,16 +4510,17 @@ fn cnode_rotate(target: Cap, args: &SyscallArgs, invoker: TcbId) -> KResult<()> 
             )));
         }
 
-        let (src_parent, src_child_count) = s
+        let (src_parent, src_child_count, src_derived) = s
             .cnode_slot(src_cn, src_si)
-            .map(|c| (c.parent(), c.child_count()))
-            .unwrap_or((None, 0));
+            .map(|c| (c.parent(), c.child_count(), c.is_derived()))
+            .unwrap_or((None, 0, false));
 
         // Order of writes matters when dest == src: clear src first
         // would lose the cap. Do dest assignment first; only clear
         // src if it's a distinct slot.
         if let Some(slot) = s.cnode_slot_mut(dest_cn, dest_si) {
             slot.set_cap(&src_cap);
+            slot.set_derived(src_derived);
             slot.set_parent(src_parent);
             slot.set_child_count(src_child_count);
             slot.set_revoke_epoch(0);
@@ -5004,7 +5021,8 @@ fn cnode_copy_or_mint(target: Cap, args: &SyscallArgs, invoker: TcbId, mint: boo
             slot.set_parent(Some(src_id));
             slot.set_child_count(0);
             slot.set_revoke_epoch(0);
-            child_count_inc(src_id, 1);
+            slot.set_derived(true);
+            record_copy(s, src_id);
         }
     }
     Ok(())
@@ -5071,10 +5089,10 @@ fn cnode_move(target: Cap, args: &SyscallArgs, invoker: TcbId, _mutate: bool) ->
         // Snapshot the complete source ownership state before mutating either slot — both might
         // be in the same CNode, in which case the borrow checker
         // would object to two simultaneous &mut on the same array.
-        let (src_cap, src_parent, src_child_count) = s
+        let (src_cap, src_parent, src_child_count, src_derived) = s
             .cnode_slot(src_cnode_idx, src_res.slot_index)
-            .map(|c| (c.cap(), c.parent(), c.child_count()))
-            .unwrap_or((Cap::Null, None, 0));
+            .map(|c| (c.cap(), c.parent(), c.child_count(), c.is_derived()))
+            .unwrap_or((Cap::Null, None, 0, false));
         // Upstream order: dest-not-empty check first (DeleteFirst),
         // then src-empty check (FailedLookup). Matches sel4test's
         // `is_slot_empty` helper in helpers.c.
@@ -5094,6 +5112,7 @@ fn cnode_move(target: Cap, args: &SyscallArgs, invoker: TcbId, _mutate: bool) ->
         }
         if let Some(slot) = s.cnode_slot_mut(dest_cnode_idx, dest_res.slot_index) {
             slot.set_cap(&src_cap);
+            slot.set_derived(src_derived);
             slot.set_parent(src_parent);
             slot.set_child_count(src_child_count);
             slot.set_revoke_epoch(0);
@@ -5455,7 +5474,7 @@ pub(crate) unsafe fn delete_cap_slot(s: &mut KernelState, id: MdbId) -> KResult<
         crate::smp::remote_tcb_stall(s, thread);
     }
     let parent = splice_cte_out(s, id);
-    finalise_cap_mapping(s, &cap);
+    finalise_cap_mapping(s, id, &cap);
     assert!(s.write_cte_cap(id, &Cap::Null));
     let slot = s.cte_mut(id).unwrap();
     slot.set_parent(None);
@@ -5493,6 +5512,12 @@ pub unsafe fn child_count_inc(pid: crate::cte::MdbId, by: u32) {
         .checked_add(by)
         .expect("MDB child count overflow");
     parent.set_child_count(count);
+}
+
+/// The cap in `source` was copied: the copy is its child, and neither is the object's only cap.
+pub(crate) unsafe fn record_copy(s: &mut KernelState, source: crate::cte::MdbId) {
+    child_count_inc(source, 1);
+    s.cte_mut(source).expect("the source of a copy resolves").set_derived(true);
 }
 
 /// Clear ownership metadata before a CNode descriptor or static page is reused.
@@ -6588,6 +6613,7 @@ pub mod spec {
     use crate::cap::{Badge, Cap, EndpointObj, EndpointRights, PPtr};
     include!("invocation/cnode_frame_specs.rs");
     include!("invocation/leaf_revoke_specs.rs");
+    include!("invocation/paging_finality_specs.rs");
     #[cfg(target_arch = "x86_64")]
     include!("invocation/vtd_delete_specs.rs");
     include!("invocation/asid_specs.rs");
@@ -6623,6 +6649,7 @@ pub mod spec {
         pooled_retype_capacity_is_atomic();
         revoke_chain_clears_only_descendants();
         leaf_revoke_specs::run();
+        paging_finality_specs::run();
         repeated_alloc_free_reclaims_untyped();
         cnode_copy_via_invocation();
         cnode_frame_specs::run();
