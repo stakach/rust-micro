@@ -59,6 +59,9 @@ mod table_clear_retirement_specs {
         };
         f.set_frame(5, table);
         f.set_frame(6, table);
+        for slot in [5, 6] {
+            KERNEL.get().cnodes[0].0[slot].set_derived(true);
+        }
         f.set_frame(7, Cap::PageDirectory {
             ptr: PPtr::<PageDirectoryStorage>::new(kernel_virt_to_phys(other_pd as u64)).unwrap(),
             mapped: Some(VA),

@@ -877,7 +877,8 @@ pub fn transfer_extra_caps(
             slot.set_parent(Some(source));
             slot.set_child_count(0);
             slot.set_revoke_epoch(0);
-            crate::invocation::child_count_inc(source, 1);
+            slot.set_derived(true);
+            crate::invocation::record_copy(s, source);
             processed = i as u8 + 1;
         }
         // Surface extraCaps (caps processed) and capsUnwrapped in the receiver's message info.

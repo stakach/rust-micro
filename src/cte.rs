@@ -64,6 +64,9 @@ impl Cte {
             crate::asid::note_cap_write(&old, cap);
         }
         self.cap_words = to_words(cap);
+        if cap.is_null() {
+            self.set_derived(false);
+        }
     }
 
     pub fn mdb(&self) -> MdbNode {
@@ -102,6 +105,20 @@ impl Cte {
         let raw = parent.map_or(MdbId::STORED_NONE, |p| p.0 + 1);
         self.mdb_words[0] = (self.mdb_words[0] & !MdbId::MASK) | raw;
     }
+
+    /// Whether another slot may hold a cap for the same object: this cap was copied from one that
+    /// is still there, or into another slot. An object is born with one cap, so a slot without
+    /// this mark holds the only one. The mark stays when the other cap goes, and moves with the
+    /// cap.
+    pub const fn is_derived(&self) -> bool {
+        self.mdb_words[0] & Self::DERIVED != 0
+    }
+
+    pub fn set_derived(&mut self, derived: bool) {
+        self.mdb_words[0] = (self.mdb_words[0] & !Self::DERIVED) | (derived as u64 * Self::DERIVED);
+    }
+
+    const DERIVED: u64 = 1 << 63;
 
     /// Number of direct descendants whose MDB parent is this CTE. Keeping the count with the
     /// parent makes CNode Move transfer the complete derivation identity and avoids a kernel-image
@@ -206,3 +223,4 @@ impl MdbId {
 }
 
 const _: () = assert!(core::mem::size_of::<Cte>() == Cte::SIZE_BYTES);
+const _: () = assert!(Cte::DERIVED & MdbId::MASK == 0);

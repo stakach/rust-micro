@@ -90,16 +90,16 @@ unsafe fn commit_tcb_caps(s: &mut KernelState, updates: &[Option<TcbCapUpdate>])
         let Some(update) = update else { continue; };
         let old = s.cte(update.destination).unwrap().cap();
         let old_parent = splice_cte_out(s, update.destination);
-        finalise_cap_mapping(s, &old);
+        finalise_cap_mapping(s, update.destination, &old);
         if let Some((source, _)) = update.source {
-            let parent = s.cte_mut(source).unwrap();
-            parent.set_child_count(parent.child_count().checked_add(1).unwrap());
+            record_copy(s, source);
         }
         assert!(s.write_cte_cap(update.destination, &update.cap));
         let destination = s.cte_mut(update.destination).unwrap();
         destination.set_parent(update.source.map(|(source, _)| source));
         destination.set_child_count(0);
         destination.set_revoke_epoch(0);
+        destination.set_derived(update.source.is_some());
         if let Some((target, TcbSlot::IpcBuffer)) = update.destination.tcb_slot() {
             s.scheduler.slab.get_mut(target).ipc_buffer = if update.cap.is_null() { 0 } else { update.data };
         }
