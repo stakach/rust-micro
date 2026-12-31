@@ -23,9 +23,10 @@ pub mod paging;
 pub mod pic;
 pub mod pit;
 pub mod syscall_entry;
-mod star_selectors;
 pub mod task_priority;
 pub mod tick_clock;
+pub mod user_segments;
+pub(crate) mod user_selectors;
 pub mod usermode;
 pub mod vspace;
 

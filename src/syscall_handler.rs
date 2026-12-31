@@ -432,8 +432,7 @@ pub fn handle_syscall(
             // away (e.g. multi-threaded sel4test).
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                use crate::arch::x86_64::msr::{wrmsr, IA32_FS_BASE};
-                wrmsr(IA32_FS_BASE, args.a0);
+                crate::arch::x86_64::user_segments::install(args.a0);
                 if let Some(cur) = crate::kernel::current_thread() {
                     let s = crate::kernel::KERNEL.get();
                     s.scheduler.slab.get_mut(cur).cpu_context.fs_base = args.a0;
@@ -465,8 +464,10 @@ pub fn handle_syscall(
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use crate::arch::x86_64::msr::IA32_FS_BASE;
-                crate::arch::x86_64::msr::wrmsr(args.a0 as u32, args.a1);
-                if args.a0 as u32 == IA32_FS_BASE {
+                if args.a0 as u32 != IA32_FS_BASE {
+                    crate::arch::x86_64::msr::wrmsr(args.a0 as u32, args.a1);
+                } else {
+                    crate::arch::x86_64::user_segments::install(args.a1);
                     if let Some(cur) = crate::kernel::current_thread() {
                         let s = crate::kernel::KERNEL.get();
                         s.scheduler.slab.get_mut(cur).cpu_context.fs_base = args.a1;

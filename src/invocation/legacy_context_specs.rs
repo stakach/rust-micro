@@ -530,6 +530,38 @@ mod legacy_context_specs {
                         assert_eq!(t.user_context.rcx, 0xabcdef);
                     }
                 }
+                // The flags word carries the code size. Other registers leave it alone, and 32-bit
+                // code cannot be entered with SYSRETQ.
+                {
+                    use crate::arch::x86_64::user_selectors::{FLAGS_CODE32, USER32_CS, USER_CS};
+                    let t = KERNEL.get().scheduler.slab.get_mut(target);
+                    t.use_iretq_resume = false;
+                    t.user_context.rcx = 0x600002;
+                    t.user_context.r11 = 0x246;
+                    let steps = [
+                        (1 << 2, 0x246 | FLAGS_CODE32, USER32_CS),
+                        (1 << 3, 0, USER32_CS),
+                        (1 << 2, 0x246, USER_CS),
+                    ];
+                    for (mask, flags, selector) in steps {
+                        let mut partial = words;
+                        partial[0] = mask;
+                        partial[3] = flags;
+                        partial[4] = 0x9876;
+                        decode_invocation(cap, &write_request(&partial), invoker).unwrap();
+                        let t = KERNEL.get().scheduler.slab.get(target);
+                        assert_eq!(t.user_context.cs, selector as u64);
+                        assert!(t.use_iretq_resume);
+                        assert_eq!(crate::fault::resume_ip(t), 0x600002);
+                        assert_eq!(t.user_context.rflags, 0x246);
+                        decode_invocation(cap, &read_request(), invoker).unwrap();
+                        let code32 = if selector == USER32_CS { FLAGS_CODE32 } else { 0 };
+                        assert_eq!(
+                            KERNEL.get().scheduler.slab.get(invoker).msg_regs[2],
+                            0x246 | code32
+                        );
+                    }
+                }
                 // Restart must not cancel the old operation until all selected state validates.
                 let reply_index = 11;
                 let receiver = KERNEL.get().scheduler.admit(crate::tcb::Tcb::default());

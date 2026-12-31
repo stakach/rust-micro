@@ -585,10 +585,7 @@ fn ap_scheduler_loop() -> ! {
 
                         // Restore per-thread FS_BASE so userspace TLS
                         // (`%fs:0` reads) sees this thread's TLS.
-                        crate::arch::x86_64::msr::wrmsr(
-                            crate::arch::x86_64::msr::IA32_FS_BASE,
-                            tcb.cpu_context.fs_base,
-                        );
+                        crate::arch::x86_64::user_segments::install(tcb.cpu_context.fs_base);
                         // Restore the per-thread user %gs base into the swapped-out
                         // MSR: the return-to-user `swapgs` makes `%gs` this thread's
                         // TEB (Windows `%gs:0x30`), while the active %gs stays the

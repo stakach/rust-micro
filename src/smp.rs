@@ -763,6 +763,9 @@ pub mod spec {
             retirement_mailbox_acknowledges_real_flushes();
             shootdown_fans_invalidate_tlb_to_aps();
             ap_dispatches_user_thread_end_to_end();
+            if crate::simpleboot::get_num_cores() >= 2 {
+                crate::arch::x86_64::usermode::code32_threads_keep_mode_and_teb();
+            }
         }
         arch::log("SMP tests completed\n");
     }

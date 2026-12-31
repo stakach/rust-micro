@@ -1523,7 +1523,7 @@ pub unsafe fn launch_rootserver() -> ! {
         let launch_fs_base = s.scheduler.slab.get(id).cpu_context.fs_base;
         let launch_gs_base = s.scheduler.slab.get(id).cpu_context.gs_base;
         unsafe {
-            crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, launch_fs_base);
+            crate::arch::x86_64::user_segments::install(launch_fs_base);
             crate::arch::x86_64::msr::wrmsr(
                 crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
                 launch_gs_base,
