@@ -129,6 +129,8 @@ macro_rules! cpu_exception_entry {
                 "mov gs:[16 + 112], r15",
                 "mov rax, [rsp + {rip}]",
                 "mov gs:[16 + 128], rax",   // user_ctx.rip    = saved RIP
+                "mov rax, [rsp + {cs}]",
+                "mov gs:[16 + 144], rax",   // user_ctx.cs     = saved CS
                 "mov rax, [rsp + {rflags}]",
                 "mov gs:[16 + 136], rax",   // user_ctx.rflags = saved RFLAGS
                 "mov rax, [rsp + {rsp}]",
@@ -307,6 +309,8 @@ pub unsafe extern "C" fn device_not_available_entry() {
         // removed it left the #NM context inconsistent (FPU0004).
         "mov rax, [rsp + 0]",
         "mov gs:[16 + 128], rax",   // user_ctx.rip    = saved RIP
+        "mov rax, [rsp + 8]",
+        "mov gs:[16 + 144], rax",   // user_ctx.cs     = saved CS
         "mov rax, [rsp + 16]",
         "mov gs:[16 + 136], rax",   // user_ctx.rflags = saved RFLAGS
         "mov rax, [rsp + 24]",
@@ -421,7 +425,7 @@ extern "C" fn handle_device_not_available_typed(saved_rip: u64, saved_cs: u64) {
                     crate::smp::load_root(next_cr3);
                 }
             }
-            crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next_fs_base);
+            crate::arch::x86_64::user_segments::install(next_fs_base);
             crate::arch::x86_64::msr::wrmsr(
                 crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
                 next_gs_base,
@@ -515,7 +519,7 @@ pub(crate) unsafe fn dispatch_next_or_idle(idle_tag: &str) -> ! {
                     crate::smp::load_root(next_cr3);
                 }
             }
-            crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next_fs_base);
+            crate::arch::x86_64::user_segments::install(next_fs_base);
             // Restore the per-thread user %gs base into the swapped-out MSR so the resume's tail
             // `swapgs` lands this thread's TEB in %gs (Windows gs:[0x30]) — mirrors the sysret-tail
             // dispatch. Without this, resuming via this path (fault/int-0x2d) drops the TEB gs base.
@@ -589,7 +593,7 @@ unsafe fn resume_current_user_via_iretq(current: crate::tcb::TcbId) -> ! {
             crate::smp::load_root(next_cr3);
         }
     }
-    crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next_fs_base);
+    crate::arch::x86_64::user_segments::install(next_fs_base);
     crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE, next_gs_base);
     crate::arch::x86_64::syscall_entry::apply_fpu_gate_for(s.scheduler.slab.get(current));
     crate::arch::x86_64::syscall_entry::apply_debug_state_for(s.scheduler.slab.get(current));
@@ -639,6 +643,8 @@ pub unsafe extern "C" fn general_protection_fault_handler() {
         "mov gs:[16 + 112], r15",
         "mov rax, [rsp + 8]",
         "mov gs:[16 + 128], rax",   // user_ctx.rip    = saved RIP
+        "mov rax, [rsp + 16]",
+        "mov gs:[16 + 144], rax",   // user_ctx.cs     = saved CS
         "mov rax, [rsp + 24]",
         "mov gs:[16 + 136], rax",   // user_ctx.rflags = saved RFLAGS
         "mov rax, [rsp + 32]",
@@ -904,6 +910,8 @@ pub unsafe extern "C" fn page_fault_entry() {
         "mov gs:[16 + 112], r15",
         "mov rax, [rsp + 8]",
         "mov gs:[16 + 128], rax",   // user_ctx.rip    = saved RIP
+        "mov rax, [rsp + 16]",
+        "mov gs:[16 + 144], rax",   // user_ctx.cs     = saved CS
         "mov rax, [rsp + 24]",
         "mov gs:[16 + 136], rax",   // user_ctx.rflags = saved RFLAGS
         "mov rax, [rsp + 32]",
@@ -1091,6 +1099,8 @@ macro_rules! debug_entry_asm {
             "mov gs:[16 + 112], r15",
             "mov rax, [rsp + 0]",
             "mov gs:[16 + 128], rax",   // rip
+            "mov rax, [rsp + 8]",
+            "mov gs:[16 + 144], rax",   // user_ctx.cs     = saved CS
             "mov rax, [rsp + 16]",
             "mov gs:[16 + 136], rax",   // rflags
             "mov rax, [rsp + 24]",

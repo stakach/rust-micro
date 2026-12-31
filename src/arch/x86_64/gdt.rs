@@ -6,15 +6,19 @@
 //!   0       0x00      NULL (required by ISA)
 //!   1       0x08      KERNEL_CS  64-bit code, DPL=0
 //!   2       0x10      KERNEL_DS  data,        DPL=0
-//!   3       0x18      USER32_CS  placeholder; SYSRET expects it
-//!   4       0x20      USER_DS    data,        DPL=3
-//!   5       0x28      USER_CS    64-bit code, DPL=3
-//!   6-7     0x30      TSS        16-byte system descriptor
+//!   4       0x20      USER32_CS  32-bit code, DPL=3
+//!   5       0x28      USER_DS    data,        DPL=3
+//!   6       0x30      USER_CS    64-bit code, DPL=3
+//!   10      0x50      USER32_TEB the running thread's 32-bit TEB
+//!   12-     0x60      TSS        16-byte system descriptors
 //!
-//! The user-DS / user-CS pair sits adjacent to USER32_CS so the
-//! IA32_STAR's user base carries RPL 3 (0x1b). SYSRET adds 8 for
-//! SS=0x23 and 16 for CS=0x2b; omitting RPL produced SS=0x20 on KVM
-//! and a #GP at the next interrupt return.
+//! The user selectors are those of NT (`user_selectors`). They also fit
+//! SYSRET: IA32_STAR's user base is USER32_CS with RPL 3 (0x23), and
+//! SYSRET adds 8 for SS=0x2b and 16 for CS=0x33. Omitting RPL produced
+//! a ring-0 SS on KVM and a #GP at the next interrupt return.
+//!
+//! Every CPU has its own table, because USER32_TEB follows the thread
+//! that the CPU runs.
 //!
 //! The TSS holds `rsp0`, the kernel stack the CPU loads when a user
 //! thread enters the kernel via SYSCALL or an exception. It's
@@ -30,13 +34,11 @@ use core::arch::asm;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
-pub const USER32_CS: u16 = 0x18; // GDT index; STAR adds user RPL bits
-pub const USER_DS: u16 = 0x20 | 3;
-pub const USER_CS: u16 = 0x28 | 3;
+use super::user_selectors::{teb32_descriptor, USER32_CS, USER32_TEB, USER_CS, USER_DS};
 /// Selector for CPU 0's TSS. Subsequent CPUs use selectors at
 /// `TSS_SEL_BASE + 0x10 * cpu_id` (a TSS descriptor takes two GDT
 /// slots = 0x10 bytes).
-pub const TSS_SEL_BASE: u16 = 0x30;
+pub const TSS_SEL_BASE: u16 = 0x60;
 
 /// Backwards-compatible alias for code paths that haven't been
 /// SMP-aware'd yet (single-CPU scheduler updates etc.).
@@ -50,24 +52,26 @@ pub const fn tss_selector(cpu_id: u32) -> u16 {
 // ---------------------------------------------------------------------------
 // GDT and TSS storage. Both live in BSS.
 //
-// Layout (one shared GDT across all CPUs):
-//   slots 0..6  — null + kernel/user CS/DS (see selector constants).
-//   slots 6+2k..7+2k (k = 0..MAX_CPUS) — TSS for CPU k.
-// Each TSS sits in its own per-CPU slot of the `TSS_PER_CPU` array.
+// Each CPU has a table of its own. The TSS of CPU k still sits in slots
+// 12+2k..13+2k, and only there: the Task Register names the CPU
+// (`cpu::get_cpu_id`).
 // ---------------------------------------------------------------------------
 
 use crate::smp::MAX_CPUS;
 
-const GDT_ENTRIES: usize = 6 + 2 * MAX_CPUS;
+const GDT_ENTRIES: usize = slot(TSS_SEL_BASE) + 2 * MAX_CPUS;
+
+const fn slot(selector: u16) -> usize {
+    (selector >> 3) as usize
+}
 
 #[repr(C, align(16))]
 struct GdtTable {
     entries: [u64; GDT_ENTRIES],
 }
 
-static mut GDT: GdtTable = GdtTable {
-    entries: [0; GDT_ENTRIES],
-};
+static mut GDT_PER_CPU: [GdtTable; MAX_CPUS] =
+    [const { GdtTable { entries: [0; GDT_ENTRIES] } }; MAX_CPUS];
 
 /// Minimal x86_64 TSS layout (104 bytes). Only `rsp0` is meaningful
 /// for syscall entry; the IST entries and iomap base sit at zero
@@ -167,9 +171,7 @@ const FLAGS_DATA: u8 = 0xC;
 const KERNEL_CS_DESC: u64 = segment_descriptor(0xFFFFF, 0, ACCESS_KERN_CS, FLAGS_CODE64);
 const KERNEL_DS_DESC: u64 = segment_descriptor(0xFFFFF, 0, ACCESS_KERN_DS, FLAGS_DATA);
 const USER32_CS_DESC: u64 =
-    // 32-bit user code segment placeholder. SYSRET's CS=STAR_USER+16
-    // logic gates off the L bit, but if it's mistakenly used we want
-    // a sensible 32-bit code segment. Flags: G=1, D=1, L=0 → 0xC0.
+    // Flags: G=1, D=1, L=0 → 0xC0.
     segment_descriptor(0xFFFFF, 0, ACCESS_USER_CS, 0xC);
 const USER_DS_DESC: u64 = segment_descriptor(0xFFFFF, 0, ACCESS_USER_DS, FLAGS_DATA);
 const USER_CS_DESC: u64 = segment_descriptor(0xFFFFF, 0, ACCESS_USER_CS, FLAGS_CODE64);
@@ -202,8 +204,7 @@ pub fn init_gdt() {
     init_gdt_for_cpu(0)
 }
 
-/// Per-CPU GDT/TSS init. Populates the shared GDT with all CPU
-/// TSS descriptors (the BSP path), or just loads it (AP path).
+/// Per-CPU GDT/TSS init: fills this CPU's own table and loads it.
 /// `cpu_id == 0` is BSP; non-zero is an AP that joins after the
 /// bootloader drops it at `_start`.
 pub fn init_gdt_for_cpu(cpu_id: u32) {
@@ -219,24 +220,20 @@ pub fn init_gdt_for_cpu(cpu_id: u32) {
         (*tss_p).rsp0 = rsp0;
         (*tss_p).iomap_base = tss_size as u16;
 
-        // BSP (cpu 0) builds the shared GDT entries before lgdt-ing.
-        // APs assume the GDT is already populated and just load it.
-        if cpu_id == 0 {
-            GDT.entries[0] = 0;
-            GDT.entries[1] = KERNEL_CS_DESC;
-            GDT.entries[2] = KERNEL_DS_DESC;
-            GDT.entries[3] = USER32_CS_DESC;
-            GDT.entries[4] = USER_DS_DESC;
-            GDT.entries[5] = USER_CS_DESC;
-            for cpu in 0..MAX_CPUS {
-                let tss_base = &raw const TSS_PER_CPU[cpu] as u64;
-                GDT.entries[6 + 2 * cpu] = tss_descriptor_low(tss_base, tss_limit);
-                GDT.entries[7 + 2 * cpu] = tss_base >> 32;
-            }
-        }
+        let gdt = &raw mut GDT_PER_CPU[cpu_id as usize];
+        (*gdt).entries[slot(KERNEL_CS)] = KERNEL_CS_DESC;
+        (*gdt).entries[slot(KERNEL_DS)] = KERNEL_DS_DESC;
+        (*gdt).entries[slot(USER32_CS)] = USER32_CS_DESC;
+        (*gdt).entries[slot(USER_DS)] = USER_DS_DESC;
+        (*gdt).entries[slot(USER_CS)] = USER_CS_DESC;
+        (*gdt).entries[slot(USER32_TEB)] = teb32_descriptor(0);
+        let tss_base = &raw const TSS_PER_CPU[cpu_id as usize] as u64;
+        let tss = slot(tss_selector(cpu_id));
+        (*gdt).entries[tss] = tss_descriptor_low(tss_base, tss_limit);
+        (*gdt).entries[tss + 1] = tss_base >> 32;
 
         load_gdt(
-            &raw const GDT as u64,
+            gdt as u64,
             (core::mem::size_of::<GdtTable>() - 1) as u16,
         );
         load_tss(tss_selector(cpu_id));
@@ -262,6 +259,13 @@ pub fn set_kernel_rsp_for_cpu(cpu_id: u32, rsp: u64) {
     }
 }
 
+/// Point this CPU's 32-bit TEB segment at the thread it is about to run. A selector that is
+/// already loaded keeps its old base: `user_segments::install` takes care of that.
+pub(super) unsafe fn set_teb32_base(base: u64) {
+    let gdt = &raw mut GDT_PER_CPU[crate::arch::get_cpu_id() as usize];
+    (&raw mut (*gdt).entries[slot(USER32_TEB)]).write_volatile(teb32_descriptor(base));
+}
+
 /// Read the live GDTR for fatal selector diagnostics. Only dereference it when
 /// it still names our statically mapped table; a corrupted GDTR must not turn
 /// a diagnostic into another fault.
@@ -274,19 +278,19 @@ pub(crate) fn live_user_descriptors() -> (u64, u16, Option<(u64, u64)>) {
     let base = u64::from_le_bytes([
         gdtr[2], gdtr[3], gdtr[4], gdtr[5], gdtr[6], gdtr[7], gdtr[8], gdtr[9],
     ]);
-    let expected = &raw const GDT as u64;
-    let descriptors = if base == expected && limit >= 6 * 8 - 1 {
-        unsafe { Some((GDT.entries[4], GDT.entries[5])) }
+    let table = unsafe { &raw const GDT_PER_CPU[crate::arch::get_cpu_id() as usize] };
+    let descriptors = if base == table as u64 && limit as usize >= (slot(USER_CS) + 1) * 8 - 1 {
+        unsafe { Some(((*table).entries[slot(USER_DS)], (*table).entries[slot(USER_CS)])) }
     } else {
         None
     };
     (base, limit, descriptors)
 }
 
-/// Read the GDT entry at `index` for spec assertions.
+/// Read this CPU's GDT entry at `index` for spec assertions.
 #[cfg(feature = "spec")]
 pub fn gdt_entry(index: usize) -> u64 {
-    unsafe { GDT.entries[index] }
+    unsafe { GDT_PER_CPU[crate::arch::get_cpu_id() as usize].entries[index] }
 }
 
 #[cfg(feature = "spec")]
@@ -351,28 +355,29 @@ pub mod spec {
 
     pub fn test_gdt() {
         arch::log("Running GDT/TSS tests...\n");
-        layout_matches_seL4_convention();
+        layout_matches_nt_selectors();
         tss_rsp0_set();
         descriptor_bits_check_out();
         arch::log("GDT/TSS tests completed\n");
     }
 
     #[inline(never)]
-    fn layout_matches_seL4_convention() {
+    fn layout_matches_nt_selectors() {
         // Selectors at the documented offsets.
         assert_eq!(KERNEL_CS, 0x08);
         assert_eq!(KERNEL_DS, 0x10);
-        assert_eq!(USER32_CS, 0x18);
-        assert_eq!(USER_DS, 0x23);
-        assert_eq!(USER_CS, 0x2B);
-        assert_eq!(TSS_SEL, 0x30);
+        assert_eq!(USER32_CS, 0x23);
+        assert_eq!(USER_DS, 0x2b);
+        assert_eq!(USER_CS, 0x33);
+        assert_eq!(USER32_TEB, 0x53);
+        assert_eq!(TSS_SEL, 0x60);
         // Slot 0 must be the null descriptor.
         assert_eq!(gdt_entry(0), 0);
         // Kernel CS / DS non-zero, TSS pair non-zero.
         assert_ne!(gdt_entry(1), 0);
         assert_ne!(gdt_entry(2), 0);
-        assert_ne!(gdt_entry(6), 0);
-        arch::log("  ✓ GDT layout matches seL4 selector convention\n");
+        assert_ne!(gdt_entry(slot(TSS_SEL)), 0);
+        arch::log("  ✓ GDT layout matches the NT selectors\n");
     }
 
     #[inline(never)]
@@ -405,12 +410,12 @@ pub mod spec {
         assert_eq!((kds >> 40) & ACCESS_MASK, 0x92);
 
         // User CS: access byte = 0xFA, DPL=3 at bits 45..46.
-        let ucs = gdt_entry(5);
+        let ucs = gdt_entry(slot(USER_CS));
         assert_eq!((ucs >> 40) & ACCESS_MASK, 0xFA);
         assert_eq!((ucs >> 45) & 3, 3, "user CS must have DPL=3");
 
         // User DS: access byte = 0xF2, DPL=3.
-        let uds = gdt_entry(4);
+        let uds = gdt_entry(slot(USER_DS));
         assert_eq!((uds >> 40) & ACCESS_MASK, 0xF2);
         assert_eq!((uds >> 45) & 3, 3, "user DS must have DPL=3");
 

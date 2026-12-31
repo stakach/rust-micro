@@ -316,7 +316,7 @@ pub(crate) fn quiescence_entry(ctx: &IretqContext) -> Option<crate::smp::UserEnt
             rsi: ctx.rsi, rdi: ctx.rdi, rbp: ctx.rbp, rsp: ctx.rsp,
             r8: ctx.r8, r9: ctx.r9, r10: ctx.r10, r11: ctx.r11,
             r12: ctx.r12, r13: ctx.r13, r14: ctx.r14, r15: ctx.r15,
-            rip: ctx.rip, rflags: ctx.rflags,
+            rip: ctx.rip, rflags: ctx.rflags, cs: ctx.cs,
         },
         kind: crate::smp::UserEntryKind::Interrupt,
     })
@@ -390,6 +390,7 @@ pub(crate) fn swap_iretq_context_if_preempted(
                     prev_tcb.user_context.rsp = ctx.rsp;
                     prev_tcb.user_context.rip = ctx.rip;
                     prev_tcb.user_context.rflags = ctx.rflags;
+                    prev_tcb.user_context.cs = ctx.cs;
                     prev_tcb.use_iretq_resume = true;
                 }
                 s.scheduler.set_current(None);
@@ -432,6 +433,7 @@ pub(crate) fn swap_iretq_context_if_preempted(
             prev_tcb.user_context.rsp = ctx.rsp;
             prev_tcb.user_context.rip = ctx.rip;
             prev_tcb.user_context.rflags = ctx.rflags;
+            prev_tcb.user_context.cs = ctx.cs;
             prev_tcb.use_iretq_resume = true;
         }
         // Now take the same-core early return, AFTER having saved the
@@ -483,6 +485,9 @@ pub(crate) fn swap_iretq_context_if_preempted(
             ctx.rip = next_ctx.rcx;
             ctx.rflags = next_ctx.r11;
         }
+        // A thread saved by SYSCALL has the 64-bit selector here.
+        ctx.cs = next_ctx.cs;
+        ctx.ss = super::user_selectors::USER_DS as u64;
         // Whatever the source, never iretq into user mode with IF
         // clear — a spinning thread would shut the CPU off from
         // every maskable interrupt (timer ticks included).
@@ -494,8 +499,7 @@ pub(crate) fn swap_iretq_context_if_preempted(
         // live, so the new thread's %fs-relative reads (sel4runtime
         // keeps the IPC buffer pointer in TLS) dereferenced the
         // wrong thread's TLS block.
-        crate::arch::x86_64::msr::wrmsr(
-            crate::arch::x86_64::msr::IA32_FS_BASE,
+        crate::arch::x86_64::user_segments::install(
             s.scheduler.slab.get(next).cpu_context.fs_base,
         );
         // Likewise the incoming thread's user %gs base. The IRQ entry stubs do

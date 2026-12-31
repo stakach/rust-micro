@@ -16,6 +16,7 @@ pub(super) fn install_registers(t: &mut crate::tcb::Tcb, regs: &[u64]) {
 
 #[cfg(target_arch = "x86_64")]
 fn install_selected_registers(t: &mut crate::tcb::Tcb, regs: &[u64], mask: u64) {
+    use crate::arch::x86_64::user_selectors::{code_selector, sanitize_flags_word, FLAGS_CODE32};
     let selected = |index: usize| mask & (1u64 << index) != 0;
     let old_iretq = t.use_iretq_resume;
     let rip = if selected(0) {
@@ -25,7 +26,7 @@ fn install_selected_registers(t: &mut crate::tcb::Tcb, regs: &[u64], mask: u64) 
     };
     // Upstream user-legal flags, with bit1 and IF forced. Unselected flags remain exact.
     let flags = if selected(2) {
-        (regs[2] & 0xdd5) | 0x202
+        sanitize_flags_word(regs[2])
     } else {
         crate::fault::resume_flags(t)
     };
@@ -65,8 +66,12 @@ fn install_selected_registers(t: &mut crate::tcb::Tcb, regs: &[u64], mask: u64) 
     set!(16, r14);
     set!(17, r15);
     if selected(0) || selected(2) || selected(5) || selected(13) {
-        // SYSRET uses RCX/R11 as IP/flags; independently selected RCX/R11 require IRET.
-        let iretq = old_iretq || selected(5) || selected(13);
+        // SYSRET uses RCX/R11 as IP/flags; independently selected RCX/R11 require IRET. So does
+        // 32-bit code, which SYSRETQ cannot enter.
+        let code32 = flags & FLAGS_CODE32 != 0;
+        let iretq = old_iretq || selected(5) || selected(13) || code32;
+        t.user_context.cs = code_selector(flags);
+        let flags = flags & !FLAGS_CODE32;
         t.user_context.rip = rip;
         t.user_context.rflags = flags;
         t.user_context.rcx = if iretq { rcx } else { rip };

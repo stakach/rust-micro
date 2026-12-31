@@ -8,6 +8,11 @@ use super::paging::{kernel_virt_to_phys, read_cr3, PTE_PRESENT, PTE_RW, PTE_USER
 mod ping_spec;
 #[cfg(feature = "spec")]
 pub use ping_spec::launch_smp_ping_thread;
+#[cfg(feature = "spec")]
+#[path = "compat_mode_spec.rs"]
+mod compat_mode_spec;
+#[cfg(feature = "spec")]
+pub use compat_mode_spec::code32_threads_keep_mode_and_teb;
 #[cfg(all(feature = "spec", target_arch = "x86_64"))]
 pub(crate) use ping_spec::{PING_REGISTER_SENTINEL, PING_SYSCALL_PC};
 

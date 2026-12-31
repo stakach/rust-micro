@@ -397,13 +397,15 @@ pub fn reported_ip(f: &crate::tcb::Tcb) -> Word {
     f.user_context.fault_ip
 }
 
+/// The flags word: RFLAGS, and the size of the code the thread runs (`FLAGS_CODE32`).
 #[cfg(target_arch = "x86_64")]
 pub fn resume_flags(f: &crate::tcb::Tcb) -> Word {
-    if f.use_iretq_resume {
+    let rflags = if f.use_iretq_resume {
         f.user_context.rflags
     } else {
         f.user_context.r11
-    }
+    };
+    crate::arch::x86_64::user_selectors::flags_word(rflags, f.user_context.cs)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -429,8 +431,16 @@ pub fn set_resume_ip(f: &mut crate::tcb::Tcb, ip: Word) {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub fn set_resume_flags(f: &mut crate::tcb::Tcb, flags: Word) {
+pub fn set_resume_flags(f: &mut crate::tcb::Tcb, word: Word) {
+    use crate::arch::x86_64::user_selectors::{code_selector, FLAGS_CODE32};
+    let flags = word & !FLAGS_CODE32;
     f.user_context.rflags = flags;
+    f.user_context.cs = code_selector(word);
+    if word & FLAGS_CODE32 != 0 && !f.use_iretq_resume {
+        // SYSRETQ goes to 64-bit code only.
+        f.user_context.rip = f.user_context.rcx;
+        f.use_iretq_resume = true;
+    }
     if !f.use_iretq_resume {
         f.user_context.r11 = flags;
     }
@@ -467,6 +477,7 @@ pub unsafe fn apply_fault_reply(
     length: usize,
     regs: &[Word],
 ) -> bool {
+    use crate::arch::x86_64::user_selectors::sanitize_flags_word;
     let fault_type = s.scheduler.slab.get(caller).pending_fault;
     let t = s.scheduler.slab.get_mut(caller);
     t.pending_fault = 0;
@@ -526,7 +537,7 @@ pub unsafe fn apply_fault_reply(
                 t.user_context.rsp = regs[16];
             }
             if n > 17 {
-                set_resume_flags(t, (regs[17] & 0xDD5) | 0x202);
+                set_resume_flags(t, sanitize_flags_word(regs[17]));
             }
             label == 0
         }
@@ -540,7 +551,7 @@ pub unsafe fn apply_fault_reply(
                 t.user_context.rsp = regs[1];
             }
             if n > 2 {
-                set_resume_flags(t, (regs[2] & 0xDD5) | 0x202);
+                set_resume_flags(t, sanitize_flags_word(regs[2]));
             }
             label == 0
         }
@@ -558,7 +569,7 @@ pub unsafe fn apply_fault_reply(
             if n >= 18 {
                 set_resume_ip(t, regs[0]);
                 t.user_context.rsp = regs[1];
-                set_resume_flags(t, (regs[2] & 0xDD5) | 0x202);
+                set_resume_flags(t, sanitize_flags_word(regs[2]));
                 t.user_context.rax = regs[3];
                 t.user_context.rbx = regs[4];
                 t.user_context.rdx = regs[6];

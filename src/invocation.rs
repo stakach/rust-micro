@@ -5999,6 +5999,7 @@ fn decode_tcb(
                         t.user_context.rsp = args.a3;
                         t.user_context.rdi = args.a4;
                         t.user_context.r11 = 0x202;
+                        t.user_context.cs = crate::arch::x86_64::user_selectors::USER_CS as u64;
                     } else {
                         // Upstream seL4_TCB_WriteRegisters wire layout
                         // (per libsel4 stub):
@@ -6425,15 +6426,13 @@ fn decode_tcb(
                     #[cfg(target_arch = "x86_64")]
                     unsafe {
                         if Some(id) == crate::kernel::current_thread() {
-                            use crate::arch::x86_64::msr::{
-                                wrmsr, IA32_FS_BASE, IA32_KERNEL_GS_BASE,
-                            };
+                            use crate::arch::x86_64::msr::{wrmsr, IA32_KERNEL_GS_BASE};
                             // The user %gs base is applied via the swapped-out MSR so
                             // the return-to-user `swapgs` makes it the active %gs.
                             if want_gs {
                                 wrmsr(IA32_KERNEL_GS_BASE, base);
                             } else {
-                                wrmsr(IA32_FS_BASE, base);
+                                crate::arch::x86_64::user_segments::install(base);
                             }
                         }
                     }

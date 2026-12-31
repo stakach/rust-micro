@@ -21,7 +21,9 @@
 //!         rax across the syscall. Errors are signalled out of band
 //!         via msginfo labels and faults, not via a rax sentinel.
 
-use crate::arch::x86_64::gdt::{KERNEL_CS, USER32_CS};
+use crate::arch::x86_64::gdt::KERNEL_CS;
+use super::user_selectors::{USER32_CS, USER_CS, USER_DS};
+pub(crate) use super::user_selectors::sanitize_user_rflags;
 use crate::arch::x86_64::msr::*;
 
 /// RAII guard that releases the BKL when dropped. Keeps every
@@ -276,14 +278,6 @@ const HOSTED_NT_NATIVE_CALL_LABEL: u64 = 0x4E54;
 const HOSTED_NT_NATIVE_CALL_MIN_WORDS: u64 = 2;
 const MSGINFO_LENGTH_MASK: u64 = 0x7f;
 const MSGINFO_CAP_FIELDS_MASK: u64 = 0xf80;
-const USER_RFLAGS_PRESERVED_MASK: u64 = 0xDD5;
-const USER_RFLAGS_FORCED_BITS: u64 = 0x202;
-
-#[inline]
-pub(crate) const fn sanitize_user_rflags(flags: u64) -> u64 {
-    (flags & USER_RFLAGS_PRESERVED_MASK) | USER_RFLAGS_FORCED_BITS
-}
-
 #[inline]
 const fn is_hosted_nt_native_call_msginfo(msginfo: u64) -> bool {
     let length = msginfo & MSGINFO_LENGTH_MASK;
@@ -470,12 +464,16 @@ pub fn init_syscall_msrs() {
         //   bits 47..32 = CS selector for SYSCALL: kernel CS at
         //                 entry; SS = entry+8.
         //   bits 63..48 = user base including RPL 3: SYSRET SS =
-        //                 base+8 (0x23), CS = base+16 (0x2b).
-        let star = super::star_selectors::star_value(KERNEL_CS, USER32_CS);
+        //                 base+8 (0x2b), CS = base+16 (0x33).
+        let star = super::user_selectors::star_value(KERNEL_CS, USER32_CS);
         wrmsr(IA32_STAR, star);
 
         // SYSCALL entry RIP.
         wrmsr(IA32_LSTAR, syscall_entry as u64);
+        // On AMD processors SYSCALL works in 32-bit code too, and comes here in ring 0.
+        wrmsr(IA32_CSTAR, code32_syscall_entry as u64);
+        // SYSENTER faults while its code selector is null. No firmware value may stay.
+        wrmsr(IA32_SYSENTER_CS, 0);
 
         // RFLAGS mask.
         wrmsr(IA32_FMASK, FMASK_VALUE);
@@ -555,6 +553,9 @@ pub struct UserContext {
     /// Independent RFLAGS slot for the iretq resume path. Same
     /// reasoning as `rip`.
     pub rflags: u64,
+    /// Code selector for the iretq resume path: 64-bit code, or 32-bit code of a WOW64 thread.
+    /// SYSCALL comes from 64-bit code only, and SYSRETQ returns there.
+    pub cs: u64,
 }
 
 impl UserContext {
@@ -578,6 +579,7 @@ impl UserContext {
             rsp: 0,
             rip: 0,
             rflags: 0,
+            cs: USER_CS as u64,
         }
     }
 
@@ -636,6 +638,7 @@ const PER_CPU_INIT: PerCpuSyscallArea = PerCpuSyscallArea {
         rsp: 0,
         rip: 0,
         rflags: 0,
+        cs: USER_CS as u64,
     },
 };
 
@@ -770,22 +773,20 @@ pub fn init_per_cpu_gs() {
 /// `ctx.rip` and `ctx.rflags` source the iretq frame. `ctx.rcx`
 /// and `ctx.r11` are restored to the actual RCX/R11 registers.
 ///
-/// User code segment: USER_CS = 0x2B (GDT entry 5, RPL=3). Stack
-/// segment: USER_DS = 0x23 (entry 4, RPL=3). Mirrors the values
-/// installed by `gdt::init_gdt`.
+/// The code segment is the thread's (`ctx.cs`): 64-bit, or 32-bit for a WOW64
+/// thread that runs 32-bit code. The stack segment is the same for both.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn enter_user_via_iretq(ctx: *const UserContext) -> ! {
     core::arch::naked_asm!(
         // Build the iretq frame on the kernel stack:
-        //   [rsp+32] = SS    = 0x23                 (USER_DS | 3)
+        //   [rsp+32] = SS    = USER_DS
         //   [rsp+24] = RSP   = ctx.rsp              (offset 120)
         //   [rsp+16] = RFLAGS = ctx.rflags          (offset 136)
-        //   [rsp+8]  = CS    = 0x2B                 (USER_CS | 3)
+        //   [rsp+8]  = CS    = ctx.cs               (offset 144)
         //   [rsp+0]  = RIP   = ctx.rip              (offset 128)
         // We push in reverse order (top-of-stack last in mem terms).
-        "mov rax, 0x23",
-        "push rax",
+        "push {user_ds}",
         "mov rax, [rdi + 120]", // RSP
         "push rax",
         "mov rax, [rdi + 136]", // RFLAGS
@@ -798,8 +799,7 @@ pub unsafe extern "C" fn enter_user_via_iretq(ctx: *const UserContext) -> ! {
         "and rax, 0xDD5", // keep user-controllable flags only
         "or rax, 0x202",  // force IF=1 (+ reserved bit 1)
         "push rax",
-        "mov rax, 0x2B",
-        "push rax",
+        "push qword ptr [rdi + 144]", // CS
         "mov rax, [rdi + 128]", // RIP
         "push rax",
         // Restore GPRs from ctx (but skip RDI — we still need it).
@@ -822,6 +822,7 @@ pub unsafe extern "C" fn enter_user_via_iretq(ctx: *const UserContext) -> ! {
         // the active/KERNEL gs invariant stays balanced.
         "swapgs",
         "iretq",
+        user_ds = const USER_DS as u64,
     );
 }
 
@@ -912,6 +913,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov gs:[16 + 104], r14",
         "mov gs:[16 + 112], r15",
         "mov gs:[16 + 120], rsp",
+        "mov qword ptr gs:[16 + 144], {user_cs}",
 
         // Switch to the kernel stack (gs:[0] = kernel_rsp).
         "mov rsp, gs:[0]",
@@ -960,6 +962,32 @@ pub unsafe extern "C" fn syscall_entry() {
         "sysretq",
         handler = sym rust_syscall_dispatch,
         tail_probe = sym trace_hook_syscall_tail,
+        user_cs = const USER_CS as u64,
+    );
+}
+
+/// SYSCALL from 32-bit code, on processors that allow it there. NT has no such call: the thread
+/// gets the invalid-opcode exception that other processors raise for it.
+///
+/// The instruction left the address after it in RCX and the flags in R11, and changed neither
+/// stack nor GS. Build the frame of a real exception and go on as one.
+#[unsafe(naked)]
+unsafe extern "C" fn code32_syscall_entry() {
+    core::arch::naked_asm!(
+        "swapgs",
+        "mov gs:[16 + 120], rsp",
+        "mov rsp, gs:[0]",
+        "push {user_ds}",
+        "push qword ptr gs:[16 + 120]",
+        "push r11",
+        "push {user32_cs}",
+        "sub ecx, 2",
+        "push rcx",
+        "swapgs",
+        "jmp {invalid_opcode}",
+        user_ds = const USER_DS as u64,
+        user32_cs = const USER32_CS as u64,
+        invalid_opcode = sym super::exceptions::invalid_opcode_entry,
     );
 }
 
@@ -1438,7 +1466,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             // Restore per-thread FS_BASE so userspace TLS (`%fs:0`)
             // sees this thread's TLS after a context-switch syscall
             // tail. Same-thread case is a no-op write.
-            crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE, next_fs_base);
+            crate::arch::x86_64::user_segments::install(next_fs_base);
             // Restore the per-thread user %gs base into the swapped-out
             // MSR so the tail `swapgs` lands the next thread's TEB in
             // %gs (Windows `%gs:0x30`). Threads with no gs base carry 0.
@@ -1625,10 +1653,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
                             crate::smp::load_root(next_cr3);
                         }
                     }
-                    crate::arch::x86_64::msr::wrmsr(
-                        crate::arch::x86_64::msr::IA32_FS_BASE,
-                        next_fs_base,
-                    );
+                    crate::arch::x86_64::user_segments::install(next_fs_base);
                     // This path entered the kernel through SYSCALL, so the active
                     // GS base is the per-CPU area and KERNEL_GS_BASE holds the
                     // outgoing user's value. Replace that shadow value before the
@@ -1827,8 +1852,8 @@ pub mod spec {
         let ucb = ((star >> 48) & 0xFFFF) as u16;
         assert_eq!(kcs, KERNEL_CS);
         assert_eq!(ucb, USER32_CS | 3);
-        assert_eq!(ucb + 8, crate::arch::x86_64::gdt::USER_DS);
-        assert_eq!(ucb + 16, crate::arch::x86_64::gdt::USER_CS);
+        assert_eq!(ucb + 8, USER_DS);
+        assert_eq!(ucb + 16, USER_CS);
         arch::log("  ✓ STAR produces ring-3 SYSRET SS + CS selectors\n");
     }
 
