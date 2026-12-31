@@ -199,7 +199,8 @@ struct DeviceUntypedSpec {
     size_bits: u8,
 }
 
-const MAX_ROOTSERVER_DEVICE_UNTYPEDS: usize = CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS - 1;
+/// The other entries are the two RAM Untypeds.
+const MAX_ROOTSERVER_DEVICE_UNTYPEDS: usize = CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS - 2;
 
 #[derive(Copy, Clone)]
 struct DeviceUntypedList {
@@ -660,6 +661,28 @@ static mut ROOTSERVER_UT: RootserverUntyped = RootserverUntyped {
     base_paddr: 0,
     size_bits: 0,
 };
+
+/// A second RAM Untyped, below 4 GiB. `size_bits == 0` when the machine has none to give.
+static mut LOW_UT: RootserverUntyped = RootserverUntyped {
+    base_paddr: 0,
+    size_bits: 0,
+};
+
+/// Same contract as [`install_rootserver_untyped`].
+pub unsafe fn install_low_untyped(base_paddr: u64, size_bits: u8) {
+    LOW_UT.base_paddr = base_paddr;
+    LOW_UT.size_bits = size_bits;
+}
+
+fn low_untyped() -> Option<seL4_UntypedDesc> {
+    let (paddr, size_bits) = unsafe { (LOW_UT.base_paddr, LOW_UT.size_bits) };
+    (size_bits != 0).then_some(seL4_UntypedDesc {
+        paddr,
+        sizeBits: size_bits,
+        isDevice: 0,
+        padding: [0; 6],
+    })
+}
 
 /// Wire the boot-time-reserved rootserver Untyped region. Call once
 /// before `launch_rootserver`. paddr must be 2^size_bits-aligned.
@@ -1280,6 +1303,21 @@ pub unsafe fn launch_rootserver() -> ! {
             },
         );
     }
+    // The low RAM Untyped comes last, so that the device Untypeds keep their slots.
+    let mut untyped_end = untyped_slot + 1 + device_untypeds.len();
+    if let Some(low) = low_untyped() {
+        rs_set(
+            s,
+            untyped_end,
+            &Cap::Untyped {
+                ptr: PAddr::<UntypedStorage>::new(low.paddr),
+                block_bits: low.sizeBits,
+                free_index: 0,
+                is_device: false,
+            },
+        );
+        untyped_end += 1;
+    }
     // Phase 42 — userImageFrames: install one `Cap::Frame` per page
     // the loader pre-mapped for the rootserver (image + stack + IPC
     // buffer + BootInfo). sel4utils' vspace bootstrap walks these
@@ -1288,7 +1326,7 @@ pub unsafe fn launch_rootserver() -> ! {
     // already-installed PTs (without this, allocman's PT_Map fails
     // with `seL4_DeleteFirst` whenever it tries to reuse a PD slot
     // the loader already populated).
-    let user_image_start: Word = (untyped_slot as Word) + 1 + device_untypeds.len() as Word;
+    let user_image_start: Word = untyped_end as Word;
     let n_image_pages = IMAGE_PAGE_COUNT;
     for i in 0..n_image_pages {
         let pm = IMAGE_PAGES[i];
@@ -1580,13 +1618,17 @@ unsafe fn build_bootinfo(
             padding: [0; 6],
         };
     }
-    let untyped_count: Word = 1 + device_untypeds.len() as Word;
+    let mut untyped_count: Word = 1 + device_untypeds.len() as Word;
+    if let Some(low) = low_untyped() {
+        empty_untypeds[untyped_count as usize] = low;
+        untyped_count += 1;
+    }
 
     let n_cores = crate::simpleboot::get_num_cores() as Word;
     // Phase 36e / 42 — canonical slot layout under MCS:
     //   0..15  initial caps (some Null where unsupported)
     //   16..(16+n_cores)  per-CPU SchedControl
-    //   20..20+untyped_count  Untypeds (RAM at 20, device at 21..)
+    //   20..20+untyped_count  Untypeds (RAM at 20, device at 21.., low RAM last)
     //   (rest)  empty (sel4test allocates here)
     let schedcontrol_start: Word = 16;
     let schedcontrol_end: Word = schedcontrol_start + n_cores.min(4);

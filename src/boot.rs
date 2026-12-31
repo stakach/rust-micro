@@ -652,10 +652,27 @@ pub fn reserve_user_page_region() -> Result<(), BootError> {
         crate::rootserver::install_rootserver_untyped(ut_base, ut_size_bits as u8);
     }
 
+    // A device with 32-bit addresses that no IOMMU translates needs RAM below 4 GiB, and the
+    // Untyped above usually comes from the other side of the PCI hole.
+    if let Some(size_bits) = choose_low_untyped_size_bits(&free) {
+        let base = carve_chunk(&mut free, 1u64 << size_bits, size_bits)?;
+        arch::log("boot: reserved low-ut @0x");
+        log_hex64(base);
+        arch::log("..");
+        log_hex64(base + (1u64 << size_bits));
+        arch::log("\n");
+        unsafe {
+            crate::rootserver::install_low_untyped(base, size_bits as u8);
+        }
+    }
+
     Ok(())
 }
 
 const ROOTSERVER_UT_MIN_SIZE_BITS: u32 = 28; // 256 MiB
+/// Smaller blocks could fall into the low conventional memory where `place_rootserver` puts the
+/// rootserver.
+const LOW_UT_MIN_SIZE_BITS: u32 = 24; // 16 MiB
 /// The largest rootserver Untyped. An aligned power of two needs a free region that contains
 /// a multiple of its own size, so guest RAM maps to it in steps: QEMU's 3 GiB guest has 1 GiB
 /// above the PCI hole at 4 GiB and yields 1 GiB; a 4 GiB guest has 2 GiB there and yields
@@ -682,17 +699,24 @@ fn choose_rootserver_untyped_size_bits(free: &RegionList) -> Result<u32, BootErr
 }
 
 fn rootserver_untyped_fits(free: &RegionList, size_bits: u32) -> bool {
-    let Some(size) = 1u64.checked_shl(size_bits) else {
-        return false;
-    };
-    for i in 0..free.len {
-        let f = free.entries[i];
-        let base = align_up(f.start, size_bits);
-        if base.checked_add(size).map(|e| e <= f.end).unwrap_or(false) {
-            return true;
-        }
-    }
-    false
+    first_fit(free, size_bits).is_some()
+}
+
+/// The end of the lowest aligned block of this size: the one that `carve_chunk` takes.
+fn first_fit(free: &RegionList, size_bits: u32) -> Option<u64> {
+    let size = 1u64.checked_shl(size_bits)?;
+    free.as_slice().iter().find_map(|region| {
+        let end = align_up(region.start, size_bits).checked_add(size)?;
+        (end <= region.end).then_some(end)
+    })
+}
+
+/// The largest block that is left and lies wholly below 4 GiB. Regions are sorted, so if the
+/// lowest block of a size ends above 4 GiB, all do.
+fn choose_low_untyped_size_bits(free: &RegionList) -> Option<u32> {
+    (LOW_UT_MIN_SIZE_BITS..32)
+        .rev()
+        .find(|&size_bits| first_fit(free, size_bits).is_some_and(|end| end <= 1 << 32))
 }
 
 /// Carve a contiguous chunk of `size` bytes (aligned to `1 << align_bits`)
@@ -786,6 +810,7 @@ pub mod spec {
         place_rootserver_fails_when_too_small();
         rootserver_untyped_takes_the_largest_size_that_fits();
         rootserver_untyped_uses_512_mib_when_1_gib_does_not_fit();
+        low_untyped_is_the_largest_block_left_below_4_gib();
         rootserver_untyped_falls_back_to_minimum();
         rootserver_untyped_fails_below_minimum();
         #[cfg(target_arch = "x86_64")]
@@ -924,6 +949,33 @@ pub mod spec {
             assert_eq!(choose_rootserver_untyped_size_bits(&free).unwrap(), expected);
         }
         arch::log("  ✓ rootserver Untyped takes the largest size that fits\n");
+    }
+
+    #[inline(never)]
+    fn low_untyped_is_the_largest_block_left_below_4_gib() {
+        // A 3 GiB guest: the main Untyped takes the GiB above the hole.
+        let map = [
+            entry(0x260_0000, 0x7def_d000, MemKind::Free),
+            entry(0x1_0000_0000, 0x1_4000_0000, MemKind::Free),
+        ];
+        let mut free = extract_free(&map).unwrap();
+        assert_eq!(carve_chunk(&mut free, 1 << 30, 30).unwrap(), 0x1_0000_0000);
+        assert_eq!(choose_low_untyped_size_bits(&free), Some(29));
+        assert_eq!(carve_chunk(&mut free, 1 << 29, 29).unwrap(), 0x2000_0000);
+
+        // A block that starts below 4 GiB and ends above it is not low.
+        let map = [entry(0xf000_0000, 0x3_0000_0000, MemKind::Free)];
+        let free = extract_free(&map).unwrap();
+        assert_eq!(choose_low_untyped_size_bits(&free), Some(28));
+        let map = [entry(0x1_0000_0000, 0x3_0000_0000, MemKind::Free)];
+        let free = extract_free(&map).unwrap();
+        assert_eq!(choose_low_untyped_size_bits(&free), None);
+
+        // Nothing is taken from the low conventional memory.
+        let map = [entry(0, 0xa0_0000, MemKind::Free)];
+        let free = extract_free(&map).unwrap();
+        assert_eq!(choose_low_untyped_size_bits(&free), None);
+        arch::log("  ✓ low Untyped is the largest block left below 4 GiB\n");
     }
 
     #[inline(never)]
