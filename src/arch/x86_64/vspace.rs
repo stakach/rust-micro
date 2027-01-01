@@ -169,12 +169,13 @@ impl FrameMappingAttributes {
     }
 
     pub const fn compressed(rights: Word) -> Self {
-        // Compressed map bit 3 opts into strong UC: PWT=1, PCD=1 with the
-        // default PAT. Bits 0-1 remain capability rights and bit 2 is NX.
+        // Compressed map bit 3 opts into strong UC: PWT=1, PCD=1. Bit 4 alone opts into
+        // write-combining: entry 4 of `cpu::MEMORY_TYPES`. Bits 0-1 remain
+        // capability rights and bit 2 is NX.
         Self {
             write_through: rights & 0b1000 != 0,
             cache_disabled: rights & 0b1000 != 0,
-            pat: false,
+            pat: rights & 0b1_0000 != 0,
             execute_never: rights & 4 != 0,
         }
     }
@@ -492,6 +493,15 @@ pub mod spec {
                 FrameRights::ReadWrite, uncached).unwrap();
             assert_eq!(uncached_leaf & (3 << 3), 3 << 3);
             assert_eq!(uncached_leaf >> 63, 1);
+            let combining_leaf = frame_mapping_entry(0x4000_0000, bits,
+                FrameRights::ReadWrite, FrameMappingAttributes::compressed(0b1_0111)).unwrap();
+            assert_eq!(combining_leaf & (3 << 3), 0);
+            assert_eq!(combining_leaf >> 63, 1);
+            match bits {
+                12 => assert_ne!(combining_leaf & 1 << 7, 0),
+                21 => assert_ne!(combining_leaf & 1 << 12, 0),
+                _ => {}
+            }
             for (rights, flags) in [
                 (FrameRights::KernelOnly, 3u64),
                 (FrameRights::ReadOnly, 5),

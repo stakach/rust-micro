@@ -750,6 +750,8 @@ pub mod spec {
             "every AP turns on the caches that a reset leaves off");
         assert_eq!(crate::arch::x86_64::cpu::entry_no_execute_mask(), started,
             "every started CPU must set EFER.NXE at entry");
+        assert_eq!(crate::arch::x86_64::cpu::write_combining_mask(), started,
+            "every started CPU must select write-combining with the PAT bit alone");
         arch::log("  every CPU sets EFER.NXE before touching NX kernel mappings\n");
     }
 
