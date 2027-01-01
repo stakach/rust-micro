@@ -17,19 +17,30 @@ pub(crate) fn apic_identity_samples(cpu: CpuId) -> u64 {
 #[cfg(feature = "spec")]
 static ENTRY_NO_EXECUTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// The memory types that a page table entry selects with PWT, PCD and PAT (bits 0 to 2 of the
+/// index): write-back, write-through, UC-, strong uncached, write-combining, write-through, UC-,
+/// strong uncached. These are the reset values, except that entry 4 is write-combining as in seL4.
+/// No mapping uses entry 4 before this CPU has the table, so no stale translation can disagree.
+const MEMORY_TYPES: u64 = 0x0007_0401_0007_0406;
+
 /// Kernel mappings set bit 63 (NX), which is a reserved bit until this CPU's EFER.NXE is
 /// set. Simpleboot enters each AP with its own loader EFER, and a late AP reads the MBI and
 /// its APIC ID through the BSP's NX linear map before its own init: without NXE that walk
 /// takes a reserved-bit #PF on the loader IDT and triple-faults the machine
-/// (userspace-ntos#287). Call first on every CPU, before any kernel memory access.
+/// (userspace-ntos#287). Every CPU also gets the same memory types. Call first on every CPU, before any kernel memory access.
 #[inline(always)]
 pub fn prepare_entry() {
-    use super::msr::{rdmsr, wrmsr, EFER_NXE, IA32_EFER};
+    use super::msr::{rdmsr, wrmsr, EFER_NXE, IA32_EFER, IA32_PAT};
     unsafe {
         wrmsr(IA32_EFER, rdmsr(IA32_EFER) | EFER_NXE);
+        wrmsr(IA32_PAT, MEMORY_TYPES);
         #[cfg(feature = "spec")]
         if rdmsr(IA32_EFER) & EFER_NXE != 0 {
             ENTRY_NO_EXECUTE.fetch_or(1 << initial_apic_id(), Ordering::Relaxed);
+        }
+        #[cfg(feature = "spec")]
+        if rdmsr(IA32_PAT) >> (4 * 8) & 0xff == 1 {
+            WRITE_COMBINING.fetch_or(1 << initial_apic_id(), Ordering::Relaxed);
         }
     }
 }
@@ -68,6 +79,15 @@ static CACHES_ENABLED: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 #[cfg(feature = "spec")]
 pub(crate) fn caches_enabled_mask() -> u32 {
     CACHES_ENABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "spec")]
+static WRITE_COMBINING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// CPUs on which a leaf with only the PAT bit is write-combining.
+#[cfg(feature = "spec")]
+pub(crate) fn write_combining_mask() -> u32 {
+    WRITE_COMBINING.load(Ordering::Relaxed)
 }
 
 /// CPUs whose EFER.NXE was set when they left `prepare_entry`.
