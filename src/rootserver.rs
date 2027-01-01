@@ -145,7 +145,7 @@ pub(crate) const ROOTSERVER_AUX_PAGES: u64 = 3;
 ///   index 3 (radix 12 = 4096 slots). Matches the AY-demo convention
 ///   (CNodes 1, 2 went to sender/receiver); cnode_ptr(3) backs
 ///   `Cap::CNode` slot 2 in the rootserver's own CNode.
-/// * extern-rootserver (the NT executive): descriptor zero names a radix-20 CNode whose exact
+/// * extern-rootserver (the NT executive): descriptor zero names a radix-21 CNode whose exact
 ///   physical storage is reserved from boot RAM. It carries no fixed CTE array in the kernel ELF.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_IDX: usize = 3;
@@ -159,10 +159,10 @@ pub const ROOTSERVER_CNODE_IDX: usize = crate::kernel::DYNAMIC_CNODE_BASE;
 /// from — they MUST all agree or cptr resolution corrupts.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_RADIX: u8 = crate::kernel::CNODE_RADIX;
-/// The widest a parent link can name. The NT executive keeps a capability for every page of its
-/// processes and drivers: a desktop with 37 drivers used 519000 of the 524288 slots of radix 19.
+/// The widest a parent link can name. The NT executive keeps about two capabilities for every
+/// page of its processes and drivers: with 1 GiB in use it had 560000. This is enough for 4 GiB.
 #[cfg(feature = "extern-rootserver")]
-pub const ROOTSERVER_CNODE_RADIX: u8 = 20;
+pub const ROOTSERVER_CNODE_RADIX: u8 = 21;
 #[cfg(feature = "extern-rootserver")]
 const _: () = assert!(ROOTSERVER_CNODE_RADIX as u32 <= crate::cte::MdbId::SLOT_BITS);
 #[cfg(feature = "extern-rootserver")]
@@ -200,7 +200,8 @@ struct DeviceUntypedSpec {
 }
 
 /// The other entries are the two RAM Untypeds.
-const MAX_ROOTSERVER_DEVICE_UNTYPEDS: usize = CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS - 2;
+const MAX_ROOTSERVER_DEVICE_UNTYPEDS: usize = 
+    CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS - 1 - MAX_EXTRA_RAM_UNTYPEDS;
 
 #[derive(Copy, Clone)]
 struct DeviceUntypedList {
@@ -706,26 +707,33 @@ static mut ROOTSERVER_UT: RootserverUntyped = RootserverUntyped {
     size_bits: 0,
 };
 
-/// A second RAM Untyped, below 4 GiB. `size_bits == 0` when the machine has none to give.
-static mut LOW_UT: RootserverUntyped = RootserverUntyped {
-    base_paddr: 0,
-    size_bits: 0,
-};
+/// Blocks of RAM besides [`ROOTSERVER_UT`]. A region divides into at most two blocks of each
+/// size, so this leaves room for what matters of several regions.
+pub const MAX_EXTRA_RAM_UNTYPEDS: usize = 24;
 
-/// Same contract as [`install_rootserver_untyped`].
-pub unsafe fn install_low_untyped(base_paddr: u64, size_bits: u8) {
-    LOW_UT.base_paddr = base_paddr;
-    LOW_UT.size_bits = size_bits;
+struct RamUntypeds {
+    blocks: [seL4_UntypedDesc; MAX_EXTRA_RAM_UNTYPEDS],
+    len: usize,
 }
 
-fn low_untyped() -> Option<seL4_UntypedDesc> {
-    let (paddr, size_bits) = unsafe { (LOW_UT.base_paddr, LOW_UT.size_bits) };
-    (size_bits != 0).then_some(seL4_UntypedDesc {
-        paddr,
-        sizeBits: size_bits,
-        isDevice: 0,
-        padding: [0; 6],
-    })
+static mut RAM_UTS: RamUntypeds = RamUntypeds {
+    blocks: [seL4_UntypedDesc { paddr: 0, sizeBits: 0, isDevice: 0, padding: [0; 6] };
+        MAX_EXTRA_RAM_UNTYPEDS],
+    len: 0,
+};
+
+/// Same contract as [`install_rootserver_untyped`], for each of the other blocks.
+pub unsafe fn add_ram_untyped(paddr: u64, size_bits: u8) {
+    let uts = &mut *core::ptr::addr_of_mut!(RAM_UTS);
+    uts.blocks[uts.len] =
+        seL4_UntypedDesc { paddr, sizeBits: size_bits, isDevice: 0, padding: [0; 6] };
+    uts.len += 1;
+}
+
+/// Written only at boot, before the rootserver is loaded.
+fn ram_untypeds() -> &'static [seL4_UntypedDesc] {
+    let uts = unsafe { &*core::ptr::addr_of!(RAM_UTS) };
+    &uts.blocks[..uts.len]
 }
 
 /// Wire the boot-time-reserved rootserver Untyped region. Call once
@@ -1347,15 +1355,15 @@ pub unsafe fn launch_rootserver() -> ! {
             },
         );
     }
-    // The low RAM Untyped comes last, so that the device Untypeds keep their slots.
+    // The other RAM Untypeds come last, so that the device Untypeds keep their slots.
     let mut untyped_end = untyped_slot + 1 + device_untypeds.len();
-    if let Some(low) = low_untyped() {
+    for block in ram_untypeds() {
         rs_set(
             s,
             untyped_end,
             &Cap::Untyped {
-                ptr: PAddr::<UntypedStorage>::new(low.paddr),
-                block_bits: low.sizeBits,
+                ptr: PAddr::<UntypedStorage>::new(block.paddr),
+                block_bits: block.sizeBits,
                 free_index: 0,
                 is_device: false,
             },
@@ -1680,8 +1688,8 @@ unsafe fn build_bootinfo(
         };
     }
     let mut untyped_count: Word = 1 + device_untypeds.len() as Word;
-    if let Some(low) = low_untyped() {
-        empty_untypeds[untyped_count as usize] = low;
+    for block in ram_untypeds() {
+        empty_untypeds[untyped_count as usize] = *block;
         untyped_count += 1;
     }
 
@@ -1689,7 +1697,7 @@ unsafe fn build_bootinfo(
     // Phase 36e / 42 — canonical slot layout under MCS:
     //   0..15  initial caps (some Null where unsupported)
     //   16..(16+n_cores)  per-CPU SchedControl
-    //   20..20+untyped_count  Untypeds (RAM at 20, device at 21.., low RAM last)
+    //   20..20+untyped_count  Untypeds (RAM at 20, device at 21.., other RAM last)
     //   (rest)  empty (sel4test allocates here)
     let schedcontrol_start: Word = 16;
     let schedcontrol_end: Word = schedcontrol_start + n_cores.min(4);
@@ -1856,7 +1864,7 @@ pub struct PageMapping {
 #[cfg(not(feature = "extern-rootserver"))]
 pub const IMAGE_PAGES_CAP: usize = 2048;
 #[cfg(feature = "extern-rootserver")]
-pub const IMAGE_PAGES_CAP: usize = 8192;
+pub const IMAGE_PAGES_CAP: usize = 10240;
 
 /// All user-image pages the loader installed in the rootserver's
 /// PML4. Populated by `load()`, consumed by `install_rootserver_initial_caps`

@@ -634,8 +634,7 @@ pub fn reserve_user_page_region() -> Result<(), BootError> {
 
     // Phase 42 — backing memory for the rootserver's Untyped cap.
     //
-    // This remains a single power-of-two, power-of-two-aligned seL4 Untyped, and it is the
-    // last carve: free memory it does not take is used by nothing. Size it from the live
+    // A single power-of-two, power-of-two-aligned seL4 Untyped. Size it from the live
     // Simpleboot map, as large as fits, so a guest given more RAM hands the rootserver more
     // and smaller spec maps still boot.
     let ut_size_bits = choose_rootserver_untyped_size_bits(&free)?;
@@ -654,17 +653,20 @@ pub fn reserve_user_page_region() -> Result<(), BootError> {
         crate::rootserver::install_rootserver_untyped(ut_base, ut_size_bits as u8);
     }
 
-    // A device with 32-bit addresses that no IOMMU translates needs RAM below 4 GiB, and the
-    // Untyped above usually comes from the other side of the PCI hole.
-    if let Some(size_bits) = choose_low_untyped_size_bits(&free) {
-        let base = carve_chunk(&mut free, 1u64 << size_bits, size_bits)?;
-        arch::log("boot: reserved low-ut @0x");
+    // All other memory, in as few blocks as it divides into. Nothing uses what is left then.
+    // These are also where a device with 32-bit addresses that no IOMMU translates gets its
+    // memory: the Untyped above usually comes from the other side of the PCI hole.
+    for _ in 0..crate::rootserver::MAX_EXTRA_RAM_UNTYPEDS {
+        let Some((base, size_bits)) = carve_largest_block(&mut free)? else {
+            break;
+        };
+        arch::log("boot: reserved ram-ut @0x");
         log_hex64(base);
         arch::log("..");
         log_hex64(base + (1u64 << size_bits));
         arch::log("\n");
         unsafe {
-            crate::rootserver::install_low_untyped(base, size_bits as u8);
+            crate::rootserver::add_ram_untyped(base, size_bits as u8);
         }
     }
 
@@ -674,7 +676,12 @@ pub fn reserve_user_page_region() -> Result<(), BootError> {
 const ROOTSERVER_UT_MIN_SIZE_BITS: u32 = 28; // 256 MiB
 /// Smaller blocks could fall into the low conventional memory where `place_rootserver` puts the
 /// rootserver.
-const LOW_UT_MIN_SIZE_BITS: u32 = 24; // 16 MiB
+const RAM_UT_MIN_SIZE_BITS: u32 = 24; // 16 MiB
+/// Retype clears objects through the kernel's linear map.
+#[cfg(target_arch = "x86_64")]
+const RAM_UT_END: u64 = crate::arch::x86_64::paging::LINEAR_MAP_GIB << 30;
+#[cfg(not(target_arch = "x86_64"))]
+const RAM_UT_END: u64 = u64::MAX;
 /// The largest rootserver Untyped. An aligned power of two needs a free region that contains
 /// a multiple of its own size, so guest RAM maps to it in steps: QEMU's 3 GiB guest has 1 GiB
 /// above the PCI hole at 4 GiB and yields 1 GiB; a 4 GiB guest has 2 GiB there and yields
@@ -701,24 +708,30 @@ fn choose_rootserver_untyped_size_bits(free: &RegionList) -> Result<u32, BootErr
 }
 
 fn rootserver_untyped_fits(free: &RegionList, size_bits: u32) -> bool {
-    first_fit(free, size_bits).is_some()
-}
-
-/// The end of the lowest aligned block of this size: the one that `carve_chunk` takes.
-fn first_fit(free: &RegionList, size_bits: u32) -> Option<u64> {
-    let size = 1u64.checked_shl(size_bits)?;
-    free.as_slice().iter().find_map(|region| {
-        let end = align_up(region.start, size_bits).checked_add(size)?;
-        (end <= region.end).then_some(end)
+    let Some(size) = 1u64.checked_shl(size_bits) else {
+        return false;
+    };
+    free.as_slice().iter().any(|region| {
+        align_up(region.start, size_bits).checked_add(size).is_some_and(|end| end <= region.end)
     })
 }
 
-/// The largest block that is left and lies wholly below 4 GiB. Regions are sorted, so if the
-/// lowest block of a size ends above 4 GiB, all do.
-fn choose_low_untyped_size_bits(free: &RegionList) -> Option<u32> {
-    (LOW_UT_MIN_SIZE_BITS..32)
-        .rev()
-        .find(|&size_bits| first_fit(free, size_bits).is_some_and(|end| end <= 1 << 32))
+/// Take the largest naturally aligned block that is left, and of equal ones the highest.
+/// `None` when only blocks too small to be worth a capability are left.
+fn carve_largest_block(free: &mut RegionList) -> Result<Option<(u64, u32)>, BootError> {
+    for size_bits in (RAM_UT_MIN_SIZE_BITS..=ROOTSERVER_UT_MAX_SIZE_BITS).rev() {
+        let size = 1u64 << size_bits;
+        for i in (0..free.len).rev() {
+            let region = free.entries[i];
+            let base = region.end.min(RAM_UT_END) & !(size - 1);
+            let Some(base) = base.checked_sub(size).filter(|&base| base >= region.start) else {
+                continue;
+            };
+            carve_at(free, i, base, size)?;
+            return Ok(Some((base, size_bits)));
+        }
+    }
+    Ok(None)
 }
 
 /// Carve a contiguous chunk of `size` bytes (aligned to `1 << align_bits`)
@@ -730,33 +743,39 @@ fn carve_chunk(free: &mut RegionList, size: u64, align_bits: u32) -> Result<u64,
         let f = free.entries[i];
         let base = align_up(f.start, align_bits);
         if base.checked_add(size).map(|e| e <= f.end).unwrap_or(false) {
-            let chunk_end = base + size;
-            // Splice: keep prefix below chunk, suffix above.
-            let prefix = PRegion::new(f.start, base);
-            let suffix = PRegion::new(chunk_end, f.end);
-            free.entries[i] = prefix;
-            if !suffix.is_empty() {
-                if free.len >= MAX_FREEMEM_REGIONS {
-                    return Err(BootError::TooManyRegions);
-                }
-                let mut j = free.len;
-                while j > i + 1 {
-                    free.entries[j] = free.entries[j - 1];
-                    j -= 1;
-                }
-                free.entries[i + 1] = suffix;
-                free.len += 1;
-            }
-            if free.entries[i].is_empty() {
-                for j in i..(free.len - 1) {
-                    free.entries[j] = free.entries[j + 1];
-                }
-                free.len -= 1;
-            }
+            carve_at(free, i, base, size)?;
             return Ok(base);
         }
     }
     Err(BootError::NoSuitableRegion)
+}
+
+/// Take `size` bytes at `base`, which lie in free region `i`.
+fn carve_at(free: &mut RegionList, i: usize, base: u64, size: u64) -> Result<(), BootError> {
+    let f = free.entries[i];
+    // Splice: keep prefix below chunk, suffix above.
+    let prefix = PRegion::new(f.start, base);
+    let suffix = PRegion::new(base + size, f.end);
+    if !suffix.is_empty() {
+        if free.len >= MAX_FREEMEM_REGIONS {
+            return Err(BootError::TooManyRegions);
+        }
+        let mut j = free.len;
+        while j > i + 1 {
+            free.entries[j] = free.entries[j - 1];
+            j -= 1;
+        }
+        free.entries[i + 1] = suffix;
+        free.len += 1;
+    }
+    free.entries[i] = prefix;
+    if prefix.is_empty() {
+        for j in i..(free.len - 1) {
+            free.entries[j] = free.entries[j + 1];
+        }
+        free.len -= 1;
+    }
+    Ok(())
 }
 
 fn log_count(n: usize) {
@@ -812,7 +831,8 @@ pub mod spec {
         place_rootserver_fails_when_too_small();
         rootserver_untyped_takes_the_largest_size_that_fits();
         rootserver_untyped_uses_512_mib_when_1_gib_does_not_fit();
-        low_untyped_is_the_largest_block_left_below_4_gib();
+        the_rest_of_the_memory_becomes_aligned_blocks();
+        ram_blocks_stay_in_reach_and_out_of_low_memory();
         rootserver_untyped_falls_back_to_minimum();
         rootserver_untyped_fails_below_minimum();
         #[cfg(target_arch = "x86_64")]
@@ -954,7 +974,7 @@ pub mod spec {
     }
 
     #[inline(never)]
-    fn low_untyped_is_the_largest_block_left_below_4_gib() {
+    fn the_rest_of_the_memory_becomes_aligned_blocks() {
         // A 3 GiB guest: the main Untyped takes the GiB above the hole.
         let map = [
             entry(0x260_0000, 0x7def_d000, MemKind::Free),
@@ -962,22 +982,42 @@ pub mod spec {
         ];
         let mut free = extract_free(&map).unwrap();
         assert_eq!(carve_chunk(&mut free, 1 << 30, 30).unwrap(), 0x1_0000_0000);
-        assert_eq!(choose_low_untyped_size_bits(&free), Some(29));
-        assert_eq!(carve_chunk(&mut free, 1 << 29, 29).unwrap(), 0x2000_0000);
+        for expected in [
+            (0x4000_0000, 29),
+            (0x2000_0000, 29),
+            (0x6000_0000, 28),
+            (0x1000_0000, 28),
+            (0x7000_0000, 27),
+            (0x0800_0000, 27),
+            (0x7800_0000, 26),
+            (0x0400_0000, 26),
+            (0x7c00_0000, 24),
+            (0x0300_0000, 24),
+        ] {
+            assert_eq!(carve_largest_block(&mut free), Ok(Some(expected)));
+        }
+        assert_eq!(carve_largest_block(&mut free), Ok(None));
+        let left: u64 = free.as_slice().iter().map(|region| region.end - region.start).sum();
+        assert!(left < 32 << 20, "only the edges are left");
+        arch::log("  ✓ the rest of the memory becomes aligned blocks\n");
+    }
 
-        // A block that starts below 4 GiB and ends above it is not low.
-        let map = [entry(0xf000_0000, 0x3_0000_0000, MemKind::Free)];
-        let free = extract_free(&map).unwrap();
-        assert_eq!(choose_low_untyped_size_bits(&free), Some(28));
-        let map = [entry(0x1_0000_0000, 0x3_0000_0000, MemKind::Free)];
-        let free = extract_free(&map).unwrap();
-        assert_eq!(choose_low_untyped_size_bits(&free), None);
-
-        // Nothing is taken from the low conventional memory.
+    #[inline(never)]
+    fn ram_blocks_stay_in_reach_and_out_of_low_memory() {
+        // The low conventional memory is for the rootserver.
         let map = [entry(0, 0xa0_0000, MemKind::Free)];
-        let free = extract_free(&map).unwrap();
-        assert_eq!(choose_low_untyped_size_bits(&free), None);
-        arch::log("  ✓ low Untyped is the largest block left below 4 GiB\n");
+        let mut free = extract_free(&map).unwrap();
+        assert_eq!(carve_largest_block(&mut free), Ok(None));
+        assert_eq!(free.as_slice(), &[PRegion::new(0, 0xa0_0000)]);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let map = [entry(RAM_UT_END - (16 << 20), RAM_UT_END + (1 << 30), MemKind::Free)];
+            let mut free = extract_free(&map).unwrap();
+            assert_eq!(carve_largest_block(&mut free), Ok(Some((RAM_UT_END - (16 << 20), 24))));
+            assert_eq!(carve_largest_block(&mut free), Ok(None), "beyond the linear map");
+        }
+        arch::log("  ✓ RAM blocks stay in reach and out of low memory\n");
     }
 
     #[inline(never)]
