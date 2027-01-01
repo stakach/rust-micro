@@ -66,6 +66,8 @@ pub fn init_lapic() {
         write_reg(TASK_PRIORITY, 0);
         configure_tick();
     }
+    // Interrupts are on already, and the default handler acknowledges nothing.
+    drain_in_service();
 }
 
 /// Acknowledge the current interrupt, allowing the next pending
@@ -231,29 +233,6 @@ pub fn apic_base_paddr() -> u64 {
 // One-shot APIC timer. Used to drive the scheduler tick.
 // ---------------------------------------------------------------------------
 
-/// Configure the LAPIC timer for one-shot mode firing on `vector`.
-/// `divide_log2` selects the divisor (0 = ÷2, 1 = ÷4, ...; 7 = ÷1).
-pub fn timer_one_shot(vector: u8, divide_log2: u8, initial_count: u32) {
-    unsafe {
-        write_reg(TIMER_DIVIDE_CONFIG, divide_bits(divide_log2));
-        // LVT: vector + masked=0 + mode=0 (one-shot).
-        write_reg(TIMER_LVT, vector as u32);
-        // Writing the initial count starts the countdown.
-        write_reg(TIMER_INITIAL_COUNT, initial_count);
-    }
-}
-
-/// Configure the LAPIC timer for periodic mode firing on `vector`.
-/// LVT bit 17 = 1 selects periodic — the timer auto-rearms with
-/// `initial_count` each time it fires.
-pub fn timer_periodic(vector: u8, divide_log2: u8, initial_count: u32) {
-    unsafe {
-        write_reg(TIMER_DIVIDE_CONFIG, divide_bits(divide_log2));
-        write_reg(TIMER_LVT, (vector as u32) | (1 << 17));
-        write_reg(TIMER_INITIAL_COUNT, initial_count);
-    }
-}
-
 /// Start a one-shot countdown with the LVT MASKED — counts but
 /// never interrupts. For calibration / specs that only read the
 /// current-count register. An unmasked one-shot with no real IDT
@@ -277,7 +256,7 @@ pub fn timer_stop() {
 
 /// Divide-configuration register encoding: bit 3 + bits 1..0 form
 /// the field. Table covers the canonical inputs.
-fn divide_bits(divide_log2: u8) -> u32 {
+const fn divide_bits(divide_log2: u8) -> u32 {
     match divide_log2 {
         0 => 0b0000, // ÷2
         1 => 0b0001, // ÷4
@@ -434,8 +413,19 @@ pub fn enable_periodic_kernel_timer() {
 
 /// Choose the tick's vector, mode and rate. The timer stands still until `start_periodic_tick`.
 unsafe fn configure_tick() {
-    timer_periodic(LAPIC_TIMER_VECTOR, LAPIC_TIMER_DIVIDE_LOG2, 0);
+    for (register, value) in TICK_SETUP {
+        write_reg(register, value);
+    }
 }
+
+/// The count comes first: the firmware can leave a CPU's timer running behind a masked LVT, and a
+/// tick taken before its handler exists is never acknowledged. LVT bit 17 selects the periodic
+/// mode, in which the timer starts again each time it fires.
+const TICK_SETUP: [(usize, u32); 3] = [
+    (TIMER_INITIAL_COUNT, 0),
+    (TIMER_DIVIDE_CONFIG, divide_bits(LAPIC_TIMER_DIVIDE_LOG2)),
+    (TIMER_LVT, LAPIC_TIMER_VECTOR as u32 | 1 << 17),
+];
 
 /// One register only: each write leaves a virtual machine, and an idle CPU does this on every
 /// wake.
@@ -626,6 +616,8 @@ pub mod spec {
         timer_divide_table_covers_common_values();
         live_lapic_id_and_version_after_paging();
         live_apic_timer_decrements();
+        tick_setup_lets_no_running_timer_fire();
+        init_leaves_no_interrupt_in_service();
         super::super::tick_clock::spec::test_tick_clock();
         arch::log("LAPIC tests completed\n");
     }
@@ -691,6 +683,44 @@ pub mod spec {
         timer_stop();
         assert!(b < a, "APIC timer should decrement (a={a} b={b})");
         arch::log("  ✓ APIC timer current count decrements\n");
+    }
+
+    /// The firmware can leave a CPU's timer running behind a masked LVT. A tick it delivers during
+    /// the setup reaches the default handler, which acknowledges nothing.
+    #[inline(never)]
+    fn tick_setup_lets_no_running_timer_fire() {
+        let (mut running, mut masked) = (true, true);
+        for (register, value) in TICK_SETUP {
+            match register {
+                TIMER_INITIAL_COUNT => running = value != 0,
+                TIMER_LVT => masked = value & 1 << 16 != 0,
+                _ => {}
+            }
+            assert!(masked || !running, "the setup unmasks a running timer");
+        }
+        assert!(!masked, "the tick is ready to start");
+        arch::log("  ✓ the tick's setup lets no running timer fire\n");
+    }
+
+    /// An interrupt left in service keeps every vector of its class and below away from the CPU,
+    /// the wake-up IPI included (userspace-ntos#1543).
+    #[inline(never)]
+    fn init_leaves_no_interrupt_in_service() {
+        const UNOWNED_VECTOR: u8 = LAPIC_TIMER_VECTOR + 1;
+        let in_service = || unsafe {
+            read_reg(0x100 + UNOWNED_VECTOR as usize / 32 * 0x10) & 1 << (UNOWNED_VECTOR % 32) != 0
+        };
+        send_ipi(apic_id() as u8, UNOWNED_VECTOR);
+        for _ in 0..1_000_000 {
+            if in_service() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(in_service(), "the default handler acknowledges nothing");
+        init_lapic();
+        assert!(!in_service(), "a CPU must leave its setup able to receive IPIs");
+        arch::log("  ✓ LAPIC setup leaves no interrupt in service\n");
     }
 
     #[inline(never)]
