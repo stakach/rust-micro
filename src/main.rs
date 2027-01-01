@@ -20,9 +20,6 @@ compile_error!("supported kernel targets are x86_64 and aarch64");
 #[allow(dead_code)]
 mod simpleboot;
 
-// Required for -Z build-std flag.
-extern crate rlibc;
-
 // Loads the appropriate architecture code
 mod arch;
 

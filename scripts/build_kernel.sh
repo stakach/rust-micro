@@ -126,6 +126,7 @@ fi
 
 cargo +nightly build \
   -Z build-std=core \
+  -Z build-std-features=compiler-builtins-mem \
   -Z unstable-options \
   -Z json-target-spec \
   --target triplets/mykernel-x86.json \
