@@ -22,6 +22,8 @@ mod direct_map_preflight;
 pub(crate) use direct_map_preflight::{preflight_direct_map, DirectMapPlan};
 #[path = "boot/simpleboot_mmap_policy.rs"]
 mod simpleboot_mmap_policy;
+#[path = "boot/smbios_table.rs"]
+pub(crate) mod smbios_table;
 
 // ---------------------------------------------------------------------------
 // Memory-map representation. Independent of Simpleboot so the algorithm

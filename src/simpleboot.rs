@@ -16,6 +16,7 @@ pub const MULTIBOOT_TAG_TYPE_END: u32 = 0;
 pub const MULTIBOOT_TAG_TYPE_MODULE: u32 = 3;
 pub const MULTIBOOT_TAG_TYPE_MMAP: u32 = 6;
 pub const MULTIBOOT_TAG_TYPE_FRAMEBUFFER: u32 = 8;
+pub const MULTIBOOT_TAG_TYPE_SMBIOS: u32 = 13;
 pub const MULTIBOOT_TAG_TYPE_ACPI_OLD: u32 = 14;
 pub const MULTIBOOT_TAG_TYPE_ACPI_NEW: u32 = 15;
 pub const MULTIBOOT_TAG_TYPE_SMP: u32 = 257;
@@ -487,6 +488,21 @@ pub fn acpi_table_address() -> u64 {
         }
     }
     fallback_rsdt
+}
+
+/// The SMBIOS structure table, by the firmware's entry point in Simpleboot's tag. An entry point is
+/// never longer than a byte can say.
+#[cfg(target_arch = "x86_64")]
+pub fn smbios_table() -> Option<crate::boot::smbios_table::SmbiosTable> {
+    const ENTRY_POINT: usize = 16;
+    let tag = tags().find(|tag| tag.tag_type() == MULTIBOOT_TAG_TYPE_SMBIOS)?;
+    let length = (tag.size() as usize).checked_sub(ENTRY_POINT)?;
+    let mut entry = [0u8; u8::MAX as usize];
+    let length = length.min(entry.len());
+    for (offset, byte) in entry[..length].iter_mut().enumerate() {
+        *byte = tag.read_u8(ENTRY_POINT + offset);
+    }
+    crate::boot::smbios_table::parse(&entry[..length])
 }
 
 /// Linear-framebuffer geometry as reported by Simpleboot.

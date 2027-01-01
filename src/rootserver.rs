@@ -558,6 +558,48 @@ fn append_acpi_device_untypeds(list: &mut DeviceUntypedList) -> bool {
         .all(|entry| append_device_region(list, entry.region.start, entry.region.end))
 }
 
+/// Hand out the pages of the SMBIOS table, if the firmware keeps them for itself.
+#[cfg(all(feature = "extern-rootserver", target_arch = "x86_64"))]
+fn append_smbios_device_untypeds(list: &mut DeviceUntypedList) {
+    let Some(table) = crate::simpleboot::smbios_table() else {
+        return;
+    };
+    let mut entries = [crate::boot::MemEntry {
+        region: crate::region::PRegion::new(0, 0),
+        kind: crate::boot::MemKind::Used,
+    }; crate::boot::MAX_BOOT_MMAP_ENTRIES];
+    let count = crate::boot::read_simpleboot_mmap(&mut entries)
+        .expect("Simpleboot memory map must validate before SMBIOS publication");
+    let kept = entries[..count]
+        .iter()
+        .filter(|entry| {
+            matches!(entry.kind, crate::boot::MemKind::Used | crate::boot::MemKind::Acpi)
+        })
+        .map(|entry| (entry.region.start, entry.region.end));
+    if table.is_kept_by_firmware(kept) {
+        let (start, end) = table.pages();
+        let _ = append_device_region(list, start, end);
+    }
+}
+
+/// The SMBIOS table, if the rootserver can map it.
+#[cfg(target_arch = "x86_64")]
+fn boot_smbios_table(
+    device_untypeds: &DeviceUntypedList,
+) -> Option<crate::types::seL4_BootSmbiosTable> {
+    let table = crate::simpleboot::smbios_table()?;
+    device_untypeds
+        .covers(table.paddr, u64::from(table.length))
+        .then_some(crate::types::seL4_BootSmbiosTable {
+            paddr: table.paddr,
+            length: table.length,
+            major: table.major,
+            minor: table.minor,
+            dmiRevision: table.dmi_revision,
+            reserved: 0,
+        })
+}
+
 #[cfg(feature = "extern-rootserver")]
 fn rootserver_device_untypeds() -> DeviceUntypedList {
     let mut list = DeviceUntypedList::new();
@@ -578,6 +620,8 @@ fn rootserver_device_untypeds() -> DeviceUntypedList {
         list.covers(acpi_root.paddr, acpi_root.length as u64),
         "ACPI root table must belong to rootserver device-untyped authority"
     );
+    #[cfg(target_arch = "x86_64")]
+    append_smbios_device_untypeds(&mut list);
     if let Some(framebuffer) = crate::simpleboot::framebuffer_info() {
         assert!(
             list.unique_containing(framebuffer.paddr, framebuffer.size as u64)
@@ -1351,8 +1395,8 @@ pub unsafe fn launch_rootserver() -> ! {
     }
     let user_image_end: Word = user_image_start + n_image_pages as Word;
 
-    // Publish the kernel-validated IOAPIC route extents and the loader's authoritative Simpleboot
-    // memory map as private typed chunks before the standard TSC-frequency chunk. Keeping the
+    // Publish the kernel-validated IOAPIC route extents, the loader's authoritative Simpleboot
+    // memory map and the place of the SMBIOS table as private typed chunks before the standard TSC-frequency chunk. Keeping the
     // 20-byte TSC chunk last preserves its standard declared length while every preceding header
     // remains naturally aligned.
     #[cfg(target_arch = "x86_64")]
@@ -1417,7 +1461,21 @@ pub unsafe fn launch_rootserver() -> ! {
             firmware_range_count
                 * core::mem::size_of::<crate::types::seL4_BootFirmwareMemoryRange>(),
         );
-        let tsc_chunk = firmware_chunk.add(firmware_chunk_len);
+        let smbios_chunk = firmware_chunk.add(firmware_chunk_len);
+        let smbios_chunk_len = match boot_smbios_table(&device_untypeds) {
+            Some(table) => {
+                let length = SEL4_BI_HEADER_SIZE + core::mem::size_of_val(&table);
+                core::ptr::write_volatile(
+                    smbios_chunk as *mut u64,
+                    crate::types::SEL4_BOOTINFO_HEADER_NT_SMBIOS,
+                );
+                core::ptr::write_volatile((smbios_chunk as *mut u64).add(1), length as u64);
+                core::ptr::write(smbios_chunk.add(SEL4_BI_HEADER_SIZE).cast(), table);
+                length
+            }
+            None => 0,
+        };
+        let tsc_chunk = smbios_chunk.add(smbios_chunk_len);
         core::ptr::write_volatile(tsc_chunk as *mut u64, TSC_FREQ_HEADER_ID);
         core::ptr::write_volatile(
             (tsc_chunk as *mut u64).add(1),
@@ -1425,8 +1483,11 @@ pub unsafe fn launch_rootserver() -> ! {
         );
         let tsc_frequency_payload = tsc_chunk.add(SEL4_BI_HEADER_SIZE) as *mut u32;
         core::ptr::write_volatile(tsc_frequency_payload, 0);
-        let extra_bi_total_len: Word =
-            (topology_chunk_len + firmware_chunk_len + SEL4_BI_HEADER_SIZE + 4) as Word;
+        let extra_bi_total_len: Word = (topology_chunk_len
+            + firmware_chunk_len
+            + smbios_chunk_len
+            + SEL4_BI_HEADER_SIZE
+            + 4) as Word;
         assert!(
             extra_bi_total_len <= 4096,
             "typed extra BootInfo exceeds its mapped page"
