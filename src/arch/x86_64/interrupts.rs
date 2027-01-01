@@ -330,9 +330,7 @@ pub(crate) unsafe fn dispatch_adopted_irq() -> ! {
 
 unsafe fn restore_irq_thread_root(tcb: &crate::tcb::Tcb) {
     let next = tcb.vm_root_cr3();
-    let current: u64;
-    core::arch::asm!("mov {}, cr3", out(reg) current,
-        options(nomem, nostack, preserves_flags));
+    let current = crate::arch::x86_64::paging::read_cr3();
     if next != current {
         crate::smp::load_root(next);
     }

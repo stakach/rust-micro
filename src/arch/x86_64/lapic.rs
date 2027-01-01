@@ -147,8 +147,7 @@ extern "C" fn ipi_isr(ctx: &mut super::interrupts::IretqContext) {
     crate::smp::handle_ipis(nodes, me, |_from, kind| match kind {
         IpiKind::Reschedule => want_reschedule = true,
         IpiKind::InvalidateTlb { vaddr } => {
-            // Best-effort TLB invalidate on this CPU. Full
-            // shootdown integration with vspace ops lands later.
+            // Of the loaded root only; see `smp::shootdown_tlb`.
             unsafe {
                 core::arch::asm!(
                     "invlpg [{a}]",
@@ -157,12 +156,6 @@ extern "C" fn ipi_isr(ctx: &mut super::interrupts::IretqContext) {
                 );
             }
         }
-        IpiKind::InvalidateVspace { pml4_paddr } => unsafe {
-            let live = super::paging::read_cr3() & 0x000F_FFFF_FFFF_F000;
-            if live == pml4_paddr & 0x000F_FFFF_FFFF_F000 {
-                crate::smp::load_root(live);
-            }
-        },
         IpiKind::Stop => {
             // Halt-loop forever. Used at shutdown — no graceful
             // unwinding needed since we never resume an AP after

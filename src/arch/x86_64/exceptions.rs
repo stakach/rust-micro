@@ -418,9 +418,7 @@ extern "C" fn handle_device_not_available_typed(saved_rip: u64, saved_cs: u64) {
             let next_gs_base = tcb.cpu_context.gs_base;
             let next_ctx = tcb.user_context;
             if next_cr3 != 0 {
-                let cur_cr3: u64;
-                core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,
-                    options(nomem, nostack, preserves_flags));
+                let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
                 if next_cr3 != cur_cr3 {
                     crate::smp::load_root(next_cr3);
                 }
@@ -502,19 +500,12 @@ pub(crate) unsafe fn dispatch_next_or_idle(idle_tag: &str) -> ! {
             let next_gs_base = tcb.cpu_context.gs_base;
             let next_ctx = tcb.user_context;
             if next_cr3 != 0 {
-                // SMP: if this core went idle since its last dispatch, reload
-                // CR3 unconditionally to flush a possibly-stale TLB. While
-                // idle, `shootdown_tlb` skipped this core, so another core
-                // may have mutated the shared page tables underneath it
-                // (MULTICORE0002 — a migrated thread saw stale code/stack
-                // pages and ran wild). When NOT coming from idle, only reload
-                // on an actual vspace change — flushing every dispatch makes
-                // the yield-stress test crawl (MULTICORE0004).
+                // SMP: a core that went idle is on the kernel root, and another core may
+                // have changed the page tables since. `load_root` drops what was withdrawn
+                // (MULTICORE0002 — a migrated thread saw stale code/stack pages and ran wild).
                 super::lapic::resume_tick();
                 let was_idle = crate::smp::take_went_idle();
-                let cur_cr3: u64;
-                core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,
-                options(nomem, nostack, preserves_flags));
+                let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
                 if was_idle || next_cr3 != cur_cr3 {
                     crate::smp::load_root(next_cr3);
                 }
@@ -586,9 +577,7 @@ unsafe fn resume_current_user_via_iretq(current: crate::tcb::TcbId) -> ! {
     let next_gs_base = tcb.cpu_context.gs_base;
     let next_ctx = tcb.user_context;
     if next_cr3 != 0 {
-        let cur_cr3: u64;
-        core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,
-            options(nomem, nostack, preserves_flags));
+        let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
         if next_cr3 != cur_cr3 {
             crate::smp::load_root(next_cr3);
         }

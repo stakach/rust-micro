@@ -228,12 +228,13 @@ pub fn phys_to_lin(paddr: u64) -> u64 {
 // CR3 helpers.
 // ---------------------------------------------------------------------------
 
+/// The root this CPU runs, without the process context that `smp::load_root` chose for it.
 pub fn read_cr3() -> u64 {
     let v: u64;
     unsafe {
         asm!("mov {}, cr3", out(reg) v, options(nostack, nomem, preserves_flags));
     }
-    v
+    v & 0x000F_FFFF_FFFF_F000
 }
 
 /// The kernel's own page-table root (the loader PML4 we patch in
@@ -265,9 +266,7 @@ pub fn park_on_kernel_root() {
         return;
     }
     unsafe {
-        let cur: u64;
-        asm!("mov {}, cr3", out(reg) cur, options(nomem, nostack, preserves_flags));
-        if cur & 0x000F_FFFF_FFFF_F000 != root {
+        if read_cr3() != root {
             crate::smp::load_root(root);
         }
     }
