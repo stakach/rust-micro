@@ -17,6 +17,12 @@ pub fn decode_pc_rtc_utc(_: PcRtcRegisters, _: u8) -> Result<WallClockSnapshot, 
     Err(())
 }
 
+#[path = "../src/boot/smbios_table.rs"]
+mod smbios_table;
+mod boot {
+    pub(crate) use super::smbios_table;
+}
+
 mod arch {
     pub fn phys_to_virt(paddr: u64) -> u64 {
         paddr
