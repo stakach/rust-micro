@@ -476,6 +476,8 @@ fn ap_main_big_stack(apic_id: arch::CpuId) -> ! {
     // Each AP needs its own FPU/CR4 set up to match the BSP, or migrated
     // threads run with a different FPU config across cores (FPU0002).
     #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::cpu::enable_caches();
+    #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::fpu_ctx::init_fpu_ap();
     #[cfg(target_arch = "x86_64")]
     crate::smp::enable_process_contexts();

@@ -64,6 +64,7 @@ pub fn init_lapic() {
         write_reg(SPURIOUS_VECTOR, SVR_ENABLE | SPURIOUS_VECTOR_NUMBER);
         // Set task priority to 0 (accept all interrupts).
         write_reg(TASK_PRIORITY, 0);
+        configure_tick();
     }
 }
 
@@ -425,16 +426,21 @@ pub fn enable_periodic_kernel_timer() {
         for (cpu, clock) in (&mut *(&raw mut TICK_CLOCKS)).iter_mut().enumerate() {
             clock.start(now, cpu != BOOT_CPU);
         }
+        // The calibration used the timer masked.
+        configure_tick();
         start_periodic_tick();
     }
 }
 
+/// Choose the tick's vector, mode and rate. The timer stands still until `start_periodic_tick`.
+unsafe fn configure_tick() {
+    timer_periodic(LAPIC_TIMER_VECTOR, LAPIC_TIMER_DIVIDE_LOG2, 0);
+}
+
+/// One register only: each write leaves a virtual machine, and an idle CPU does this on every
+/// wake.
 unsafe fn start_periodic_tick() {
-    timer_periodic(
-        LAPIC_TIMER_VECTOR,
-        LAPIC_TIMER_DIVIDE_LOG2,
-        LAPIC_TIMER_INITIAL_COUNT,
-    );
+    write_reg(TIMER_INITIAL_COUNT, LAPIC_TIMER_INITIAL_COUNT);
 }
 
 /// Before the calling CPU leaves an idle loop for a thread: charge its
