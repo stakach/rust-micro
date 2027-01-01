@@ -604,6 +604,17 @@ pub const MAX_BOOT_IOAPICS: usize = 16;
 pub const BOOTINFO_HEADER_IOAPIC_TOPOLOGY: u64 = u64::from_le_bytes(*b"NTIOAPIC");
 pub const MAX_BOOT_FIRMWARE_MEMORY_RANGES: usize = 160;
 pub const BOOTINFO_HEADER_FIRMWARE_MEMORY_MAP: u64 = u64::from_le_bytes(*b"NTFWMAP1");
+pub const BOOTINFO_HEADER_SMBIOS: u64 = u64::from_le_bytes(*b"NTSMBIOS");
+
+/// Where the firmware keeps its SMBIOS structure table, and the version it follows.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BootSmbiosTable {
+    pub paddr: u64,
+    pub length: u32,
+    pub major: u8,
+    pub minor: u8,
+    pub dmi_revision: u8,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BootWallClock {
@@ -848,6 +859,20 @@ impl BootInfo {
             }
         }
         Some(records)
+    }
+
+    /// The SMBIOS table, if the firmware has one. Its pages are among the device untypeds.
+    pub fn smbios_table(&self) -> Option<BootSmbiosTable> {
+        let payload: &[u8; 16] =
+            self.extra_bootinfo_chunk(BOOTINFO_HEADER_SMBIOS)?.try_into().ok()?;
+        let table = BootSmbiosTable {
+            paddr: u64::from_le_bytes(payload[..8].try_into().ok()?),
+            length: u32::from_le_bytes(payload[8..12].try_into().ok()?),
+            major: payload[12],
+            minor: payload[13],
+            dmi_revision: payload[14],
+        };
+        (table.paddr != 0 && table.length != 0).then_some(table)
     }
 
     fn extra_bootinfo_chunk(&self, wanted: u64) -> Option<&[u8]> {

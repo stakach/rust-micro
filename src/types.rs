@@ -285,6 +285,19 @@ pub const CONFIG_MAX_NUM_BOOTINFO_IOAPICS: usize = 16;
 pub const SEL4_BOOTINFO_HEADER_NT_IOAPIC: u64 = u64::from_le_bytes(*b"NTIOAPIC");
 pub const CONFIG_MAX_NUM_BOOTINFO_FIRMWARE_MEMORY_RANGES: usize = 160;
 pub const SEL4_BOOTINFO_HEADER_NT_FIRMWARE_MEMORY_MAP: u64 = u64::from_le_bytes(*b"NTFWMAP1");
+pub const SEL4_BOOTINFO_HEADER_NT_SMBIOS: u64 = u64::from_le_bytes(*b"NTSMBIOS");
+
+/// The firmware's SMBIOS structure table. Its pages are among the device untypeds.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct seL4_BootSmbiosTable {
+    pub paddr: u64,
+    pub length: u32,
+    pub major: u8,
+    pub minor: u8,
+    pub dmiRevision: u8,
+    pub reserved: u8,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
