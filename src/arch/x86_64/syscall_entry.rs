@@ -1456,9 +1456,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             let next_fs_base = s.scheduler.slab.get(next).cpu_context.fs_base;
             let next_gs_base = s.scheduler.slab.get(next).cpu_context.gs_base;
             {
-                let cur_cr3: u64;
-                core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,
-                    options(nomem, nostack, preserves_flags));
+                let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
                 if next_cr3 != cur_cr3 {
                     crate::smp::load_root(next_cr3);
                 }
@@ -1603,12 +1601,10 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
             s.scheduler.set_active_user(None);
             loop {
                 // SMP: this core is about to go idle (no runnable
-                // thread). `shootdown_tlb` SKIPS idle cores, so any
-                // page-table mutation that happens while we're HLT'd
-                // won't IPI us — we must reload CR3 (full TLB flush) on
-                // our next dispatch instead. Mark went-idle so the
-                // redispatch below honors that, exactly like the AP
-                // scheduler loop (src/main.rs) and dispatch_next_or_idle.
+                // thread), and no retirement interrupts a core on the kernel
+                // root. Mark went-idle so that the redispatch below goes through
+                // `load_root`, exactly like the AP scheduler loop (src/main.rs)
+                // and dispatch_next_or_idle.
                 // Park on the kernel root first: the blocked caller's
                 // user vspace can be freed by another core's teardown,
                 // and our next interrupt would then read an unmapped IDT
@@ -1646,9 +1642,7 @@ pub extern "C" fn rust_syscall_dispatch(number: u64, from_user: u64) {
                     super::lapic::resume_tick();
                     let was_idle = crate::smp::take_went_idle();
                     {
-                        let cur_cr3: u64;
-                        core::arch::asm!("mov {}, cr3", out(reg) cur_cr3,
-                            options(nomem, nostack, preserves_flags));
+                        let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
                         if was_idle || next_cr3 != cur_cr3 {
                             crate::smp::load_root(next_cr3);
                         }

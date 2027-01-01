@@ -344,11 +344,11 @@ pub fn take_went_idle() -> bool {
 
 include!("smp/quiescence.rs");
 
-/// Fan a TLB-shootdown for `vaddr` to every CPU other than the
-/// caller. Used by vspace ops (Frame::Unmap, etc.) after they
-/// clear a PTE locally; remote CPUs need to invalidate their
-/// cached translations. Caller holds BKL.
-#[cfg(target_arch = "x86_64")]
+/// Fan an `InvalidateTlb` IPI for `vaddr` to every running CPU other than the
+/// caller, to prove the delivery of IPIs. VSpace operations use
+/// `retire_page_translation`, which also covers the contexts that a CPU keeps
+/// but has not loaded. Caller holds BKL.
+#[cfg(all(target_arch = "x86_64", feature = "spec"))]
 pub fn shootdown_tlb(vaddr: u64) {
     let me = crate::arch::get_cpu_id();
     let n_cores = crate::simpleboot::get_num_cores() as u32;
@@ -356,14 +356,6 @@ pub fn shootdown_tlb(vaddr: u64) {
         if cpu == me {
             continue;
         }
-        // Only a CPU actively running a user thread can hold the stale
-        // mapping in its TLB. An idle CPU (current == None) reloads CR3
-        // — which flushes the TLB — when it's next handed a thread, so
-        // a shootdown IPI to it is pure waste. Skipping idle cores
-        // matters a lot under single-threaded TCG: a single-CPU
-        // workload that unmaps frequently (DOMAINS' per-test helper
-        // teardown) would otherwise wake the 3 idle APs on every unmap,
-        // and they burn emulator cycles spinning on the BKL.
         let running = unsafe {
             let scheduler = &crate::kernel::KERNEL.get().scheduler;
             scheduler.current_for_cpu(cpu).is_some() || scheduler.active_user_for_cpu(cpu).is_some()
@@ -372,35 +364,6 @@ pub fn shootdown_tlb(vaddr: u64) {
             continue;
         }
         send_ipi(cpu, IpiKind::InvalidateTlb { vaddr });
-    }
-}
-
-/// Flush every cached translation belonging to one vspace after an
-/// intermediate paging structure is detached. Invalidating a single address
-/// is insufficient because one PT/PD/PDPT covers an entire range.
-#[cfg(target_arch = "x86_64")]
-pub fn shootdown_vspace(pml4_paddr: u64) {
-    let target = pml4_paddr & 0x000F_FFFF_FFFF_F000;
-    let live = crate::arch::x86_64::paging::read_cr3() & 0x000F_FFFF_FFFF_F000;
-    if live == target {
-        unsafe {
-            crate::smp::load_root(live);
-        }
-    }
-
-    let me = crate::arch::get_cpu_id();
-    let n_cores = crate::simpleboot::get_num_cores() as u32;
-    for cpu in 0..n_cores.min(MAX_CPUS as u32) {
-        if cpu == me {
-            continue;
-        }
-        let running = unsafe {
-            let scheduler = &crate::kernel::KERNEL.get().scheduler;
-            scheduler.current_for_cpu(cpu).is_some() || scheduler.active_user_for_cpu(cpu).is_some()
-        };
-        if running {
-            send_ipi(cpu, IpiKind::InvalidateVspace { pml4_paddr: target });
-        }
     }
 }
 
@@ -512,9 +475,11 @@ fn service_retirement_shootdown_for_cpu(cpu: AcquisitionCpu) {
 }
 
 #[cfg(target_arch = "x86_64")]
+mod process_contexts;
+#[cfg(target_arch = "x86_64")]
 mod translation_residency;
 #[cfg(target_arch = "x86_64")]
-pub use translation_residency::load_root;
+pub use translation_residency::{enable_process_contexts, load_root};
 #[cfg(all(target_arch = "x86_64", feature = "spec"))]
 pub use translation_residency::AssumeUserTranslations;
 #[cfg(target_arch = "x86_64")]
@@ -556,6 +521,7 @@ fn retire_translations(scope: RetirementScope, page: Option<u64>) -> u32 {
     assert!(!RETIREMENT_ACTIVE.swap(true, Ordering::AcqRel),
         "reentrant or concurrent translation retirement shootdown");
     let me = AcquisitionCpu::sample(crate::arch::get_cpu_id, MAX_CPUS);
+    let withdrawal = translation_residency::withdraw(scope);
     // The snapshot fences the caller's page-table stores before sampling residency.
     let resident = translation_residency::snapshot_after_unmap();
     let targets = translation_residency::retirement_targets(
@@ -570,6 +536,9 @@ fn retire_translations(scope: RetirementScope, page: Option<u64>) -> u32 {
     }
     flush_local_translations(me, translation_residency::local_flush(
         resident[me.index()], scope, page));
+    if let Some(withdrawal) = withdrawal {
+        translation_residency::caught_up(me.index(), resident[me.index()], withdrawal);
+    }
     for cpu in 0..MAX_CPUS as u32 {
         if targets & (1 << cpu) != 0 {
             while !RETIREMENT_MAILBOXES[cpu as usize].completed() {
@@ -685,6 +654,7 @@ pub enum IpiKind {
     /// for the spec; production carries an asid+range pair.
     InvalidateTlb { vaddr: u64 },
     /// Reload CR3 when the target CPU is running this address space.
+    #[cfg(target_arch = "aarch64")]
     InvalidateVspace { pml4_paddr: u64 },
     /// Stop the target CPU (used during shutdown).
     Stop,
@@ -1024,8 +994,7 @@ pub mod spec {
         let n_aps = n_cores - 1;
 
         bkl_acquire();
-        // `shootdown_tlb` skips idle cores (current == None) since they
-        // flush via CR3 reload when next scheduled. To exercise the
+        // `shootdown_tlb` skips idle cores (current == None). To exercise the
         // fan-out we mark every AP as "running" with a placeholder TCB
         // id (the InvalidateTlb handler only `invlpg`s the vaddr — it
         // never dereferences `current`), fire the shootdown, then

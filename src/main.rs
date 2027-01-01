@@ -312,6 +312,8 @@ fn bsp_main_big_stack() -> ! {
     // FINIT FXSAVE image so every new TCB starts from valid FPU state.
     #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::fpu_ctx::init_fpu_template();
+    #[cfg(target_arch = "x86_64")]
+    crate::smp::enable_process_contexts();
 
     // Phase 28d — install kernel page tables (so the LAPIC is
     // mapped at KERNEL_LAPIC_VBASE) then software-enable the BSP's
@@ -475,6 +477,8 @@ fn ap_main_big_stack(apic_id: arch::CpuId) -> ! {
     // threads run with a different FPU config across cores (FPU0002).
     #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::fpu_ctx::init_fpu_ap();
+    #[cfg(target_arch = "x86_64")]
+    crate::smp::enable_process_contexts();
 
     smp::mark_ap_alive();
 
@@ -564,20 +568,11 @@ fn ap_scheduler_loop() -> ! {
                         // immutable `tcb` borrow has ended.
                         let next_user_ctx = tcb.user_context;
 
-                        // SMP: if this AP went idle since its last
-                        // dispatch, reload CR3 to flush a possibly-stale
-                        // TLB (shootdown_tlb skips idle cores, expecting
-                        // this flush — MULTICORE0002). Otherwise only
-                        // reload on a vspace change so the yield-stress
-                        // test doesn't crawl (MULTICORE0004).
+                        // SMP: an AP that went idle is on the kernel root. `load_root`
+                        // drops what was withdrawn meanwhile (MULTICORE0002).
                         crate::arch::x86_64::lapic::resume_tick();
                         let was_idle = crate::smp::take_went_idle();
-                        let cur_cr3: u64;
-                        core::arch::asm!(
-                            "mov {}, cr3",
-                            out(reg) cur_cr3,
-                            options(nomem, nostack, preserves_flags),
-                        );
+                        let cur_cr3 = crate::arch::x86_64::paging::read_cr3();
                         let next_cr3 = tcb.vm_root_cr3();
                         if was_idle || cur_cr3 != next_cr3 {
                             crate::smp::load_root(next_cr3);

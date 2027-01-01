@@ -1,16 +1,18 @@
 //! Which user address spaces each CPU may still cache translations for.
 //!
-//! The kernel runs with CR4.PCIDE clear and never maps user pages global, so a CR3 write
-//! discards every non-global TLB and paging-structure-cache entry. A CPU can therefore cache
-//! user translations only for the root it most recently loaded. A CPU parked on the kernel
-//! root (idle, halted, or quiesced) holds none and needs no retirement IPI.
+//! User pages are never global, so a CPU uses user translations only of the root it most
+//! recently loaded. A CPU parked on the kernel root (idle, halted, or quiesced) uses none and
+//! needs no retirement IPI. It may keep those of other roots in [`process_contexts`], which it
+//! uses again only if nothing was withdrawn from the root since.
 //!
-//! Every CR3 write goes through [`load_root`]. It publishes `ANY` before the write and the
-//! exact result after it, so the record is never narrower than the TLB contents. Retirement
-//! clears the PTE, issues a full fence, and then samples the record: either it observes the
-//! CPU's publication, or that CPU's page walks begin after the fence and see the cleared entry.
+//! Every CR3 write goes through [`load_root`]. It publishes `ANY` before it reads the root's
+//! generation and writes CR3, and the exact result after that, so the record is never narrower
+//! than what the CPU may use. Retirement clears the PTE, raises the generation, issues a full
+//! fence, and then samples the record: either it observes the CPU's publication, or that CPU
+//! reads the new generation, discards what it kept, and sees the cleared entry.
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
+use super::process_contexts::{ProcessContexts, WithdrawalGenerations};
 use super::MAX_CPUS;
 
 const ROOT_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -22,6 +24,13 @@ pub(super) const ANY_USER_ROOT: u64 = u64::MAX;
 /// Boot CPUs start on the kernel root and have never loaded a user root.
 static RESIDENT_USER_ROOT: [AtomicU64; MAX_CPUS] =
     [const { AtomicU64::new(NO_USER_ROOT) }; MAX_CPUS];
+
+static WITHDRAWALS: WithdrawalGenerations = WithdrawalGenerations::new();
+/// Each element is used only by its own CPU, in kernel mode with IF clear.
+static mut PROCESS_CONTEXTS: [ProcessContexts; MAX_CPUS] =
+    [const { ProcessContexts::new() }; MAX_CPUS];
+/// CR3 bit 63: this write keeps the translations of its process context.
+const KEEP_TRANSLATIONS: u64 = 1 << 63;
 
 /// What a retirement must flush.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -104,6 +113,73 @@ pub(super) fn local_flush(resident: u64, scope: RetirementScope, page: Option<u6
     }
 }
 
+/// A retirement's generations of its root, before and after it.
+pub(super) struct Withdrawal {
+    root: u64,
+    before: u64,
+    after: u64,
+}
+
+/// Make every CPU discard what it keeps of `scope` before it uses that again. `None`: no one
+/// root was named, or the kernel root, whose retirement empties all contexts of every CPU.
+pub(super) fn withdraw(scope: RetirementScope) -> Option<Withdrawal> {
+    match scope {
+        RetirementScope::KernelRoot => None,
+        RetirementScope::AnyUserRoot => {
+            WITHDRAWALS.withdraw_from_any();
+            None
+        }
+        RetirementScope::Root(root) => {
+            let before = WITHDRAWALS.of(root);
+            WITHDRAWALS.withdraw(root);
+            Some(Withdrawal { root, before, after: WITHDRAWALS.of(root) })
+        }
+    }
+}
+
+/// The calling CPU, whose record is `resident`, has flushed what `withdrawal` withdrew.
+pub(super) fn caught_up(cpu: usize, resident: u64, withdrawal: Withdrawal) {
+    if resident == withdrawal.root {
+        unsafe { &mut (*core::ptr::addr_of_mut!(PROCESS_CONTEXTS))[cpu] }
+            .caught_up(withdrawal.root, withdrawal.before, withdrawal.after);
+    }
+}
+
+/// Let the calling CPU keep translations across CR3 writes, if it can. Once per CPU, before it
+/// runs user code.
+pub fn enable_process_contexts() {
+    const PCID: u32 = 1 << 17;
+    const CR4_PCIDE: u64 = 1 << 17;
+    let cpu = crate::arch::get_cpu_id() as usize;
+    let supported = core::arch::x86_64::__cpuid(1).ecx & PCID != 0;
+    if cpu == 0 {
+        crate::arch::log(if supported {
+            "[process contexts: translations kept across address space switches]\n"
+        } else {
+            "[process contexts: not supported, every address space switch empties the TLB]\n"
+        });
+    }
+    if !supported {
+        return;
+    }
+    unsafe {
+        // PCIDE may be set only while the context bits of CR3 are clear.
+        core::arch::asm!(
+            "mov {scratch}, cr3",
+            "and {scratch}, {root_only}",
+            "mov cr3, {scratch}",
+            "mov {scratch}, cr4",
+            "or {scratch}, {pcide}",
+            "mov cr4, {scratch}",
+            scratch = out(reg) _,
+            root_only = in(reg) !0xFFFu64,
+            pcide = in(reg) CR4_PCIDE,
+            options(nostack),
+        );
+        (&mut (*core::ptr::addr_of_mut!(PROCESS_CONTEXTS))[cpu]).enable();
+    }
+}
+
 /// Sample every CPU's record after the caller's page-table stores.
 pub(super) fn snapshot_after_unmap() -> [u64; MAX_CPUS] {
     fence(Ordering::SeqCst);
@@ -120,8 +196,13 @@ pub unsafe fn load_root(cr3: u64) {
     let record = &RESIDENT_USER_ROOT[cpu];
     record.store(ANY_USER_ROOT, Ordering::SeqCst);
     fence(Ordering::SeqCst);
+    let root = cr3 & ROOT_MASK;
     unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        let chosen = (&mut (*core::ptr::addr_of_mut!(PROCESS_CONTEXTS))[cpu])
+            .select(root, WITHDRAWALS.of(root));
+        let keep = if chosen.keep { KEEP_TRANSLATIONS } else { 0 };
+        core::arch::asm!("mov cr3, {}", in(reg) root | chosen.context | keep,
+            options(nostack, preserves_flags));
     }
     let kernel_root = crate::arch::x86_64::paging::kernel_root_cr3();
     record.store(resident_after(cr3, kernel_root), Ordering::Release);
