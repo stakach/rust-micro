@@ -40,6 +40,36 @@ fn initial_apic_id() -> u32 {
     unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 }
 }
 
+/// Turn this CPU's caches on. An AP leaves reset with CR0.CD and CR0.NW set, and neither the
+/// firmware nor Simpleboot clears them. Such a CPU caches nothing, and under AMD-V each of its CR0
+/// accesses leaves the guest (userspace-ntos#1535).
+pub fn enable_caches() {
+    const CR0_NOT_WRITE_THROUGH: u64 = 1 << 29;
+    const CR0_CACHE_DISABLE: u64 = 1 << 30;
+    unsafe {
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 &= !(CR0_NOT_WRITE_THROUGH | CR0_CACHE_DISABLE);
+        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        #[cfg(feature = "spec")]
+        {
+            asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            if cr0 & (CR0_NOT_WRITE_THROUGH | CR0_CACHE_DISABLE) == 0 {
+                CACHES_ENABLED.fetch_or(1 << get_cpu_id(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "spec")]
+static CACHES_ENABLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// CPUs that left `enable_caches` with their caches on.
+#[cfg(feature = "spec")]
+pub(crate) fn caches_enabled_mask() -> u32 {
+    CACHES_ENABLED.load(Ordering::Relaxed)
+}
+
 /// CPUs whose EFER.NXE was set when they left `prepare_entry`.
 #[cfg(feature = "spec")]
 pub(crate) fn entry_no_execute_mask() -> u32 {

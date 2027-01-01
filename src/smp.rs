@@ -746,6 +746,8 @@ pub mod spec {
     #[inline(never)]
     fn every_cpu_enables_no_execute_before_kernel_mappings() {
         let started = (1u32 << crate::simpleboot::get_num_cores()) - 1;
+        assert_eq!(crate::arch::x86_64::cpu::caches_enabled_mask(), started & !1,
+            "every AP turns on the caches that a reset leaves off");
         assert_eq!(crate::arch::x86_64::cpu::entry_no_execute_mask(), started,
             "every started CPU must set EFER.NXE at entry");
         arch::log("  every CPU sets EFER.NXE before touching NX kernel mappings\n");
