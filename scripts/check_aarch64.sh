@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 cargo +nightly check \
   -Z build-std=core \
+  -Z build-std-features=compiler-builtins-mem \
   -Z unstable-options \
   -Z json-target-spec \
   --target triplets/mykernel-aarch64.json \

@@ -17,6 +17,7 @@ pub(super) fn invoke(
     args: &SyscallArgs,
     invoker: TcbId,
 ) -> KResult<()> {
+    #[cfg(target_arch = "x86_64")] // the numbers after the architecture's own calls differ
     const _: () = assert!(InvocationLabel::SchedContextUnbindPassiveWorker as u64 == 77);
     if args.a1 != (((InvocationLabel::SchedContextUnbindPassiveWorker as u64) << 12) | 3)
         || s.scheduler.slab.get(invoker).pending_extra_caps_count != 0

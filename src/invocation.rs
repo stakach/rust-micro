@@ -3243,6 +3243,7 @@ fn decode_sched_control(
         // rust-micro extension: how this cap's CPU spent its time since it started. Both
         // counters are monotonic and in seL4_Time microseconds on the wire.
         InvocationLabel::SchedControlReadProcessorTime => {
+            #[cfg(target_arch = "x86_64")]
             const _: () = assert!(InvocationLabel::SchedControlReadProcessorTime as u64 == 80);
             let Some((idle, total)) = crate::sched_context::cpu_ticks(sched_control_core as usize)
             else {
