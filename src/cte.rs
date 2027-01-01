@@ -175,7 +175,7 @@ impl TcbSlot {
 }
 
 impl MdbId {
-    pub const SLOT_BITS: u32 = 20;
+    pub const SLOT_BITS: u32 = 21;
     pub const SLOT_MASK: u64 = (1u64 << Self::SLOT_BITS) - 1;
     pub const CNODE_IDX_BITS: u32 = 32;
     const TCB_TAG: u64 = 1u64 << (Self::CNODE_IDX_BITS + Self::SLOT_BITS);
@@ -186,7 +186,7 @@ impl MdbId {
     /// zero is no-parent, while `MdbId(0)` is a valid encoded parent and stores as one.
     pub const SENTINEL: u64 = Self::STORED_NONE;
 
-    /// `cnode_idx` is a descriptor identity; `slot` supports CNodes through radix 20.
+    /// `cnode_idx` is a descriptor identity; `slot` supports CNodes through radix 21.
     pub const fn pack(cnode_idx: u32, slot: u32) -> Self {
         Self(((cnode_idx as u64) << Self::SLOT_BITS) | ((slot as u64) & Self::SLOT_MASK))
     }

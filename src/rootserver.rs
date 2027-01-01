@@ -145,7 +145,7 @@ pub(crate) const ROOTSERVER_AUX_PAGES: u64 = 3;
 ///   index 3 (radix 12 = 4096 slots). Matches the AY-demo convention
 ///   (CNodes 1, 2 went to sender/receiver); cnode_ptr(3) backs
 ///   `Cap::CNode` slot 2 in the rootserver's own CNode.
-/// * extern-rootserver (the NT executive): descriptor zero names a radix-20 CNode whose exact
+/// * extern-rootserver (the NT executive): descriptor zero names a radix-21 CNode whose exact
 ///   physical storage is reserved from boot RAM. It carries no fixed CTE array in the kernel ELF.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_IDX: usize = 3;
@@ -159,10 +159,10 @@ pub const ROOTSERVER_CNODE_IDX: usize = crate::kernel::DYNAMIC_CNODE_BASE;
 /// from — they MUST all agree or cptr resolution corrupts.
 #[cfg(not(feature = "extern-rootserver"))]
 pub const ROOTSERVER_CNODE_RADIX: u8 = crate::kernel::CNODE_RADIX;
-/// The widest a parent link can name. The NT executive keeps a capability for every page of its
-/// processes and drivers: a desktop with 37 drivers used 519000 of the 524288 slots of radix 19.
+/// The widest a parent link can name. The NT executive keeps about two capabilities for every
+/// page of its processes and drivers: with 1 GiB in use it had 560000. This is enough for 4 GiB.
 #[cfg(feature = "extern-rootserver")]
-pub const ROOTSERVER_CNODE_RADIX: u8 = 20;
+pub const ROOTSERVER_CNODE_RADIX: u8 = 21;
 #[cfg(feature = "extern-rootserver")]
 const _: () = assert!(ROOTSERVER_CNODE_RADIX as u32 <= crate::cte::MdbId::SLOT_BITS);
 #[cfg(feature = "extern-rootserver")]
@@ -1864,7 +1864,7 @@ pub struct PageMapping {
 #[cfg(not(feature = "extern-rootserver"))]
 pub const IMAGE_PAGES_CAP: usize = 2048;
 #[cfg(feature = "extern-rootserver")]
-pub const IMAGE_PAGES_CAP: usize = 8192;
+pub const IMAGE_PAGES_CAP: usize = 10240;
 
 /// All user-image pages the loader installed in the rootserver's
 /// PML4. Populated by `load()`, consumed by `install_rootserver_initial_caps`
